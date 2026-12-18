@@ -1595,6 +1595,7 @@ fun jarvisLauncherTileSpecs(): List<LauncherTileSpec> = listOf(
     LauncherTileSpec("User Memory", "Context facts", JarvisRoutes.USER_MEMORY, JarvisColors.ModuleMemory),
     LauncherTileSpec("Permissions", "Consent & access audit", JarvisRoutes.PERMISSION_DASHBOARD, JarvisColors.NeonCyan),
     LauncherTileSpec("Diagnostics", "Service & voice health", JarvisRoutes.SERVICE_DIAGNOSTICS, JarvisColors.ModuleAutomation),
+    LauncherTileSpec("Settings Center", "All configuration in one place", JarvisRoutes.SETTINGS_CENTER, JarvisColors.ModuleSettings),
     LauncherTileSpec("About JARVIS", "Architecture & version", JarvisRoutes.ABOUT, JarvisColors.NeonCyan)
 )
 

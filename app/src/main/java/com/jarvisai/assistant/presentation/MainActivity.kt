@@ -188,6 +188,15 @@ class MainActivity : ComponentActivity() {
                             )
                         }
 
+                        composable(JarvisRoutes.SETTINGS_CENTER) {
+                            SettingsCenterScreen(
+                                settings = settings,
+                                settingsViewModel = settingsVm,
+                                onBack = { navController.popBackStack() },
+                                onNavigate = { navController.navigate(it) }
+                            )
+                        }
+
                         composable(JarvisRoutes.PROVIDER_SETTINGS) {
                             AiProviderSettingsScreen(
                                 settings = settings,

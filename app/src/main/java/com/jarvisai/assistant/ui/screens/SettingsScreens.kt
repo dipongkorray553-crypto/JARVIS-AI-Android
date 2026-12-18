@@ -50,6 +50,7 @@ fun AiProviderSettingsScreen(
     val feedback by settingsViewModel.feedbackMessage.collectAsState()
 
     val activeConfig = providerConfigs.firstOrNull { it.type == settings.activeProvider }
+    val termuxConnection by com.jarvisai.assistant.ui.components.TermuxConnectionBus.state.collectAsState()
     var modelInput by remember(settings.activeProvider, activeConfig?.model) {
         mutableStateOf(activeConfig?.model ?: settings.activeProvider.defaultModel)
     }
@@ -78,6 +79,31 @@ fun AiProviderSettingsScreen(
                         TextButton(onClick = { settingsViewModel.clearFeedback() }) { Text("OK") }
                     }
                 }
+
+            // Real loopback gateway state; "Connected" only after an actual check.
+            GlassCard(borderColor = JarvisColors.NeonCyan.copy(alpha = 0.4f)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text("Termux local gateway", style = MaterialTheme.typography.titleMedium)
+                        Text(
+                            "${termuxConnection.statusLabel} · ${termuxConnection.endpoint}",
+                            fontSize = 11.sp,
+                            color = JarvisColors.TextSecondary
+                        )
+                        Text(
+                            "Auth: ${termuxConnection.authLabel} · Models: ${termuxConnection.modelCount}" +
+                                (termuxConnection.lastLatencyMs?.let { " · Last check: $it ms" } ?: ""),
+                            fontSize = 10.sp,
+                            color = JarvisColors.TextSecondary
+                        )
+                    }
+                    com.jarvisai.assistant.ui.components.StatusDot(
+                        active = termuxConnection.status ==
+                            com.jarvisai.assistant.domain.termux.TermuxConnectionStatus.CONNECTED,
+                        activeColor = JarvisColors.SuccessGreen
+                    )
+                }
+            }
             }
 
             GlassCard {
@@ -336,6 +362,39 @@ fun ElevenLabsSettingsScreen(
             feedback?.let { msg ->
                 GlassCard(borderColor = JarvisColors.NeonCyan) {
                     Text(msg, color = JarvisColors.NeonCyan, fontSize = 12.sp)
+                }
+            }
+
+            GlassCard {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text("VOICE CAPABILITY", style = MaterialTheme.typography.labelMedium)
+                        Spacer(Modifier.height(4.dp))
+                        Text(
+                            "Bengali voice: ${if (voiceStatus.bengaliVoiceInstalled) "installed" else "missing"}" +
+                                (if (voiceStatus.bengaliOfflineVoiceInstalled) " · offline capable" else ""),
+                            fontSize = 11.sp,
+                            color = JarvisColors.TextSecondary
+                        )
+                        Text(
+                            "Delivery: ${voiceStatus.delivery.label} · " +
+                                if (voiceStatus.networkAvailable) "network available" else "offline",
+                            fontSize = 11.sp,
+                            color = JarvisColors.TextSecondary
+                        )
+                    }
+                    com.jarvisai.assistant.ui.components.StatusDot(
+                        active = voiceStatus.bengaliVoiceInstalled,
+                        activeColor = JarvisColors.ModuleVoice
+                    )
+                }
+                if (voiceStatus.ttsOfflineFallbackHint.isNotBlank()) {
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        voiceStatus.ttsOfflineFallbackHint,
+                        fontSize = 10.sp,
+                        color = JarvisColors.TextSecondary
+                    )
                 }
             }
 
@@ -1222,6 +1281,129 @@ fun AboutJarvisScreen(onBack: () -> Unit) {
                     "• Chat prompts and enabled memory facts are transmitted via TLS directly to your chosen AI provider endpoint.\n• Voice synthesis requests are sent to ElevenLabs only when enabled and configured with your key.\n• Web research queries are sent to DuckDuckGo / Wikipedia.\n• Your API keys never leave your device except as Authorization headers to your selected endpoints.",
                     style = MaterialTheme.typography.bodyMedium
                 )
+            }
+        }
+    }
+}
+
+@Composable
+private fun SettingsToggleRow(
+    title: String,
+    subtitle: String,
+    checked: Boolean,
+    onChange: (Boolean) -> Unit
+) {
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 2.dp)
+    ) {
+        Column(Modifier.weight(1f)) {
+            Text(title, color = JarvisColors.TextPrimary, fontSize = 13.sp)
+            Text(subtitle, color = JarvisColors.TextSecondary, fontSize = 10.sp)
+        }
+        Switch(checked = checked, onCheckedChange = onChange)
+    }
+}
+
+@Composable
+private fun SettingsLinkRow(title: String, onClick: () -> Unit) {
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onClick)
+            .padding(vertical = 8.dp)
+    ) {
+        Text(title, color = JarvisColors.NeonCyan, fontSize = 13.sp, modifier = Modifier.weight(1f))
+        Icon(
+            Icons.Default.ChevronRight,
+            contentDescription = null,
+            tint = JarvisColors.TextSecondary,
+            modifier = Modifier.size(16.dp)
+        )
+    }
+}
+
+/**
+ * Settings hub. Every row navigates to an existing screen and every switch
+ * writes an existing persisted setting - no decorative controls.
+ */
+@Composable
+fun SettingsCenterScreen(
+    settings: JarvisSettings,
+    settingsViewModel: SettingsViewModel,
+    onBack: () -> Unit,
+    onNavigate: (String) -> Unit
+) {
+    JarvisHudBackground {
+        Column(Modifier.fillMaxSize()) {
+            JarvisTopBar(
+                title = "Settings Center",
+                subtitle = "Assistant · Voice · Providers · Privacy · System",
+                onBack = onBack
+            )
+            LazyColumn(
+                contentPadding = PaddingValues(16.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+                modifier = Modifier.weight(1f)
+            ) {
+                item {
+                    GlassCard {
+                        Text("ASSISTANT", style = MaterialTheme.typography.labelMedium)
+                        Spacer(Modifier.height(4.dp))
+                        SettingsToggleRow(
+                            "Inject user memory",
+                            "Include approved facts in AI prompts",
+                            settings.memoryEnabled
+                        ) { settingsViewModel.setMemoryEnabled(it) }
+                        SettingsToggleRow(
+                            "Stream replies",
+                            "Show partial AI output while generating",
+                            settings.streamingEnabled
+                        ) { settingsViewModel.setStreamingEnabled(it) }
+                        SettingsToggleRow(
+                            "Low power mode",
+                            "Slower, cheaper animations",
+                            settings.lowPowerMode
+                        ) { settingsViewModel.setLowPowerMode(it) }
+                        Spacer(Modifier.height(6.dp))
+                        SettingsLinkRow("Personalization & persona") { onNavigate(JarvisRoutes.PERSONALIZATION) }
+                        SettingsLinkRow("Language (EN / বাংলা / हिन्दी)") { onNavigate(JarvisRoutes.LANGUAGE_SETTINGS) }
+                        SettingsLinkRow("Persistent memory") { onNavigate(JarvisRoutes.USER_MEMORY) }
+                    }
+                }
+                item {
+                    GlassCard {
+                        Text("VOICE", style = MaterialTheme.typography.labelMedium)
+                        Spacer(Modifier.height(4.dp))
+                        SettingsLinkRow("Voice Studio & engines") { onNavigate(JarvisRoutes.ELEVENLABS_SETTINGS) }
+                        SettingsLinkRow("Voice profiles") { onNavigate(JarvisRoutes.VOICE_PROFILE_MANAGER) }
+                    }
+                }
+                item {
+                    GlassCard {
+                        Text("AI PROVIDERS & PRIVACY", style = MaterialTheme.typography.labelMedium)
+                        Spacer(Modifier.height(4.dp))
+                        SettingsLinkRow("AI providers") { onNavigate(JarvisRoutes.PROVIDER_SETTINGS) }
+                        SettingsLinkRow("API key vault") { onNavigate(JarvisRoutes.API_KEY_MANAGEMENT) }
+                        SettingsLinkRow("Permissions") { onNavigate(JarvisRoutes.PERMISSION_DASHBOARD) }
+                    }
+                }
+                item {
+                    GlassCard {
+                        Text("SYSTEM", style = MaterialTheme.typography.labelMedium)
+                        Spacer(Modifier.height(4.dp))
+                        SettingsToggleRow(
+                            "Resume voice after reboot",
+                            "Requires the Android boot permission",
+                            settings.resumeAfterBoot
+                        ) { settingsViewModel.setResumeAfterBoot(it) }
+                        SettingsLinkRow("Diagnostics") { onNavigate(JarvisRoutes.SERVICE_DIAGNOSTICS) }
+                        SettingsLinkRow("About JARVIS") { onNavigate(JarvisRoutes.ABOUT) }
+                    }
+                }
             }
         }
     }

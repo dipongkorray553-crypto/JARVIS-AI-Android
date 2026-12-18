@@ -4,6 +4,7 @@ object JarvisRoutes {
     const val SPLASH = "splash"
     const val ONBOARDING = "onboarding"
     const val HOME = "home"
+    const val SETTINGS_CENTER = "settings_center"
     const val MODULE_LAUNCHER = "module_launcher"
     const val CHAT = "chat"
     const val VOICE_ASSISTANT = "voice_assistant"

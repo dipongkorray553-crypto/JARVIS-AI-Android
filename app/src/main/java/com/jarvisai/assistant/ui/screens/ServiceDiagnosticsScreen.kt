@@ -95,6 +95,31 @@ fun ServiceDiagnosticsScreen(
                 }
             )
 
+            GlassCard {
+                Text("DEVICE & BUILD", style = MaterialTheme.typography.labelMedium)
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    "App: ${com.jarvisai.assistant.BuildConfig.VERSION_NAME} (${com.jarvisai.assistant.BuildConfig.VERSION_CODE})",
+                    fontSize = 11.sp,
+                    color = JarvisColors.TextSecondary
+                )
+                Text(
+                    "Android: ${android.os.Build.VERSION.RELEASE} (API ${android.os.Build.VERSION.SDK_INT})",
+                    fontSize = 11.sp,
+                    color = JarvisColors.TextSecondary
+                )
+                Text(
+                    "Device: ${android.os.Build.MANUFACTURER} ${android.os.Build.MODEL} (${android.os.Build.DEVICE})",
+                    fontSize = 11.sp,
+                    color = JarvisColors.TextSecondary
+                )
+                Text(
+                    "ABI: ${android.os.Build.SUPPORTED_ABIS.firstOrNull() ?: "unknown"}",
+                    fontSize = 11.sp,
+                    color = JarvisColors.TextSecondary
+                )
+            }
+
             GlassCard(borderColor = JarvisColors.NeonCyan.copy(alpha = 0.5f)) {
                 DiagnosticsRow(
                     "Voice foreground service",
