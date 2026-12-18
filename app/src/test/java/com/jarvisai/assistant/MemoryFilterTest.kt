@@ -22,7 +22,8 @@ class MemoryFilterTest {
 
     @Test
     fun queryMatchesKeyOrValueCaseInsensitively() {
-        assertEquals(listOf("Rahim", "Old name"), MemoryFilter.filter(rows, "name").map { it.value })
+        // Newest first: "Old name" (updatedAt 200) before "Rahim" (100).
+        assertEquals(listOf("Old name", "Rahim"), MemoryFilter.filter(rows, "name").map { it.value })
         assertEquals(listOf("Dhaka"), MemoryFilter.filter(rows, "dhaka").map { it.value })
         assertTrue(MemoryFilter.filter(rows, "nothing-matches").isEmpty())
     }
