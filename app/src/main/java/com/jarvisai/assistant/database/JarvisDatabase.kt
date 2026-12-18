@@ -17,10 +17,12 @@ import kotlinx.coroutines.launch
         NoteEntity::class,
         ReminderEntity::class,
         MemoryFactEntity::class,
-        VoiceProfileEntity::class
+        VoiceProfileEntity::class,
+        SkillEntity::class,
+        SkillExecutionEntity::class
     ],
-    version = 2,
-    exportSchema = false
+    version = 3,
+    exportSchema = true
 )
 abstract class JarvisDatabase : RoomDatabase() {
     abstract fun conversationDao(): ConversationDao
@@ -28,6 +30,7 @@ abstract class JarvisDatabase : RoomDatabase() {
     abstract fun reminderDao(): ReminderDao
     abstract fun memoryDao(): MemoryDao
     abstract fun voiceProfileDao(): VoiceProfileDao
+    abstract fun skillDao(): SkillDao
 
     companion object {
         /** Phase 3 typed memory columns; existing rows become approved manual facts. */
@@ -41,6 +44,17 @@ abstract class JarvisDatabase : RoomDatabase() {
             }
         }
 
+        /**
+         * S8 Skills foundation. Purely additive: two new tables plus one index.
+         * The SQL lives in [SkillSchema] so a JVM test can verify the contract;
+         * the instrumented MigrationTestHelper check still requires a device.
+         */
+        val MIGRATION_2_3 = object : Migration(2, 3) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                SkillSchema.MIGRATION_2_3_STATEMENTS.forEach { statement -> db.execSQL(statement) }
+            }
+        }
+
         fun build(context: Context): JarvisDatabase {
             lateinit var instance: JarvisDatabase
             instance = Room.databaseBuilder(
@@ -48,7 +62,7 @@ abstract class JarvisDatabase : RoomDatabase() {
                 JarvisDatabase::class.java,
                 "jarvis_assistant.db"
             )
-                .addMigrations(MIGRATION_1_2)
+                .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
                 .addCallback(object : Callback() {
                     override fun onCreate(db: SupportSQLiteDatabase) {
                         super.onCreate(db)

@@ -37,8 +37,24 @@ New package: `com.jarvisai.assistant.domain.brain` (pure Kotlin, JVM-testable, n
 `controlledSelfCorrection`, `toolExecutionEngine`, `actionVerificationEngine`, and (Phase 3)
 `memoryInferenceEngine`, `memoryRetrieval`, `memoryRetention`, `memoryExport`.
 
-Existing routing (`CognitiveBrain.plan`, `respondToVision`, `answerVisionQuestion`) is unchanged; the new engines
-are additive and do not replace the existing pure routing, intent allowlist, or cloud-provider paths.
+Existing routing (`CognitiveBrain.plan`, `respondToVision`, `answerVisionQuestion`) keeps its public
+signatures; Phase 4 updates `answerVisionQuestion` to delegate scene answers to the pure
+`SceneUnderstandingEngine` (with both a `SceneFrame` overload and a legacy observation overload),
+while the new engines remain additive and do not replace the pure routing, intent allowlist, or
+cloud-provider paths.
+
+## Phase 4 — Grounded scene understanding
+
+`domain/vision/SceneUnderstandingEngine` provides pure-Kotlin scene models and answers:
+- `ObjectDetectionMapper` normalizes boxes to `[0..1]`, handles invalid rectangles, optional/NaN
+  confidence and unknown labels without inventing names.
+- `SceneFrame`/`CurrentFrameStore` hold the latest transient observation with timestamp and sequence.
+- `SceneUnderstandingEngine.routeQuestion/answer/summarize` routes read/face/scene questions in English,
+  Bangla and Hindi, rejects stale frames (> 2 s) and stale OCR (> 3 s), separates confident/uncertain/
+  unclassified objects, and reports only visible face cues (never identity or emotion).
+- `CognitiveBrain.answerVisionQuestion(question, frame, nowMillis, languageCode)` uses this engine;
+  the legacy observation/OCR overload builds a synthetic fresh frame for existing callers/tests.
+See `docs/REALTIME_VISION_ARCHITECTURE.md` for the full pipeline.
 
 ## Honesty rules
 

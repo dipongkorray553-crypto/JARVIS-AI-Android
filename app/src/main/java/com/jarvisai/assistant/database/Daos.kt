@@ -76,6 +76,9 @@ interface MemoryDao {
     @Query("SELECT * FROM memory_facts ORDER BY updatedAt DESC")
     suspend fun getAllFacts(): List<MemoryFactEntity>
 
+    @Query("SELECT * FROM memory_facts WHERE factKey = :key ORDER BY updatedAt DESC LIMIT 1")
+    suspend fun findByKey(key: String): MemoryFactEntity?
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsert(fact: MemoryFactEntity): Long
 
