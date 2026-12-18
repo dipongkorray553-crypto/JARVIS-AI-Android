@@ -18,7 +18,7 @@ class AutomationFilterTest {
 
     private val rows = listOf(
         row("1", label = "Torch on", at = 100L),
-        row("2", label = "Call Rahim", success = true, pending = true, at = 200L),
+        row("2", label = "Call Rahim", message = "Awaiting your confirmation", success = true, pending = true, at = 200L),
         row("3", label = "Open YouTube", success = false, message = "App not found", at = 300L)
     )
 
