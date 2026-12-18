@@ -37,7 +37,7 @@ class DashboardDesignPolicyTest {
     @Test
     fun launcherCoversEverySecondaryFeatureExactlyOnce() {
         val specs = jarvisLauncherTileSpecs()
-        assertEquals(18, specs.size)
+        assertEquals(19, specs.size)
         assertEquals(specs.size, specs.map { it.route }.distinct().size)
         val expectedRoutes = listOf(
             JarvisRoutes.CHAT,
@@ -57,6 +57,7 @@ class DashboardDesignPolicyTest {
             JarvisRoutes.USER_MEMORY,
             JarvisRoutes.PERMISSION_DASHBOARD,
             JarvisRoutes.SERVICE_DIAGNOSTICS,
+            JarvisRoutes.SETTINGS_CENTER,
             JarvisRoutes.ABOUT
         )
         assertEquals(expectedRoutes.toSet(), specs.map { it.route }.toSet())
