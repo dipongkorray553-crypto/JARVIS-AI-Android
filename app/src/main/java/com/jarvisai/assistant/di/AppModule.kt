@@ -21,6 +21,7 @@ import com.jarvisai.assistant.security.PersonalizationStore
 import com.jarvisai.assistant.security.SecretStore
 import com.jarvisai.assistant.voice.OnlineTtsClient
 import com.jarvisai.assistant.voice.TtsVoiceInspector
+import com.jarvisai.assistant.voice.VoiceSessionCoordinator
 import com.jarvisai.assistant.voice.VoiceOutputEngine
 import com.jarvisai.assistant.voice.VoiceRecognizerManager
 import okhttp3.OkHttpClient
@@ -67,10 +68,18 @@ val appModule = module {
     single { ProductivityRepository(get(), get(), get(), get()) }
     single { PhoneAutomationManager(androidContext(), get()) }
     single { BackgroundCommandDispatcher(androidContext(), get(), get(), get(), get(), get()) }
-    single { VoiceRecognizerManager(androidContext()) }
+    single { VoiceSessionCoordinator() }
+    single { VoiceRecognizerManager(androidContext(), get()) }
     single { TtsVoiceInspector(androidContext()) }
     single { OnlineTtsClient(androidContext(), get()) }
-    single { VoiceOutputEngine(androidContext(), get(), get(), get(), get(), get(), get()) }
+    single {
+        com.jarvisai.assistant.voice.TermuxNeuralTtsClient(
+            okHttpClient = get(),
+            gson = get(),
+            cacheDir = java.io.File(androidContext().cacheDir, "neural_tts")
+        )
+    }
+    single { VoiceOutputEngine(androidContext(), get(), get(), get(), get(), get(), get(), get(), get()) }
 
     viewModel { ChatViewModel(get(), get(), get(), get(), get(), get(), get(), get(), get(), get()) }
     viewModel { SettingsViewModel(get(), get(), get(), get(), get(), get(), get()) }

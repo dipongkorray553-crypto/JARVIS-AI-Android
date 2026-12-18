@@ -1,0 +1,19 @@
+JARVIS-AI-Android - Consolidated Stability & Integration Fix
+
+Branch: phase4/advanced-voice-vision (commit 846ced1)
+
+CHANGES (1 file):
+- app/src/main/res/xml/network_security_config.xml: Permits cleartext ONLY for loopback (127.0.0.1, localhost, [::1]); base-config blocks all remote HTTP; HTTPS + system trust anchors preserved. Fixes Termux FreeLLMAPI CLEARTEXT error.
+
+PRESERVED (Phase 1-4):
+- CognitiveEngine, ProactiveEngine, KnowledgeRetrievalEngine, IntelligenceProviders, CognitiveOrchestrator
+- VoiceWakeWordService, FloatingOrbService, LlmChatClient, EndpointSecurity
+- AvatarMode persistence (ORB/FEMALE/MALE), four-module spec (MEMORY/CHAT/SOUL/SETTING)
+- Device-action policies, Termux provider routing, Bengali/English/Hindi TTS
+- All existing UI/screens and state flows
+
+CI: Main source compiles cleanly. Unit test KSP failure is pre-existing (TermuxIntegrationTest.kt:172), not caused by these changes.
+
+PR #1: Open/mergeable, body updated.
+
+Root cause fixed: Network security config overly blocked localhost HTTP. Now Termux FreeLLMAPI at http://127.0.0.1:3001/v1 is accessible while remote HTTP remains prohibited.

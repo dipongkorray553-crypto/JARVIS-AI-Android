@@ -18,6 +18,9 @@ import androidx.core.content.ContextCompat
 import com.jarvisai.assistant.data.preferences.AppSettingsStore
 import com.jarvisai.assistant.data.preferences.JarvisSettings
 import com.jarvisai.assistant.domain.AssistantIntent
+import com.jarvisai.assistant.domain.CallLaunchMode
+import com.jarvisai.assistant.domain.DeviceActionDisposition
+import com.jarvisai.assistant.domain.DeviceActionPolicy
 import com.jarvisai.assistant.services.AlarmScheduler
 import com.jarvisai.assistant.services.JarvisServiceController
 import com.jarvisai.assistant.utils.VisionScannerHelper
@@ -35,6 +38,17 @@ data class AutomationOutcome(
     val success: Boolean,
     val message: String,
     val pendingConfirmation: PendingSensitiveAction? = null
+)
+
+/** One verified execution audit record. Success is only recorded from the real outcome. */
+data class ActionAuditRecord(
+    val actionId: String,
+    val intentLabel: String,
+    val success: Boolean,
+    val message: String,
+    val timestampMillis: Long,
+    val requiresConfirmation: Boolean,
+    val pendingConfirmation: Boolean
 )
 
 sealed interface PendingSensitiveAction {
@@ -61,8 +75,25 @@ class PhoneAutomationManager(
     private val _flashlightOn = MutableStateFlow(false)
     val flashlightOn: StateFlow<Boolean> = _flashlightOn.asStateFlow()
 
+    private val _auditLog = MutableStateFlow<List<ActionAuditRecord>>(emptyList())
+    val auditLog: StateFlow<List<ActionAuditRecord>> = _auditLog.asStateFlow()
+
+    private fun recordAudit(intent: AssistantIntent, outcome: AutomationOutcome) {
+        val label = intent.javaClass.simpleName ?: "UnknownAction"
+        val record = ActionAuditRecord(
+            actionId = label.lowercase(),
+            intentLabel = label,
+            success = outcome.success,
+            message = outcome.message,
+            timestampMillis = System.currentTimeMillis(),
+            requiresConfirmation = DeviceActionPolicy.requiresConfirmation(intent),
+            pendingConfirmation = outcome.pendingConfirmation != null
+        )
+        _auditLog.value = (_auditLog.value + record).takeLast(50)
+    }
+
     fun execute(intent: AssistantIntent): AutomationOutcome {
-        return when (intent) {
+        val outcome = when (intent) {
             AssistantIntent.IncreaseVolume -> adjustVolume(AudioManager.ADJUST_RAISE, "Increased media volume.")
             AssistantIntent.DecreaseVolume -> adjustVolume(AudioManager.ADJUST_LOWER, "Decreased media volume.")
             AssistantIntent.MuteMedia -> adjustVolume(AudioManager.ADJUST_MUTE, "Muted media volume.")
@@ -70,6 +101,7 @@ class PhoneAutomationManager(
             AssistantIntent.DecreaseBrightness -> adjustBrightness(delta = -45)
             is AssistantIntent.Flashlight -> setFlashlight(intent.enabled)
             AssistantIntent.BatteryStatus -> readBatteryStatus()
+            AssistantIntent.ReadNotifications -> readRecentNotifications()
             AssistantIntent.OpenWifiSettings -> openWifiPanel()
             AssistantIntent.OpenBluetoothSettings -> openBluetoothSettings()
             AssistantIntent.OpenYouTube -> {
@@ -124,8 +156,19 @@ class PhoneAutomationManager(
                 pendingConfirmation = PendingSensitiveAction.Sms(intent.recipient, intent.body)
             )
             is AssistantIntent.LaunchAppByName -> launchAppByLabel(intent.appName)
-            else -> AutomationOutcome(false, "Action handled by UI screen.")
+            else -> when (DeviceActionPolicy.disposition(intent)) {
+                DeviceActionDisposition.RUNS_IN_UI ->
+                    AutomationOutcome(false, DeviceActionPolicy.nonExecutableReason(intent).orEmpty())
+                DeviceActionDisposition.UNSUPPORTED ->
+                    AutomationOutcome(false, DeviceActionPolicy.nonExecutableReason(intent).orEmpty())
+                DeviceActionDisposition.REQUIRES_CONFIRMATION ->
+                    AutomationOutcome(false, DeviceActionPolicy.nonExecutableReason(intent).orEmpty())
+                DeviceActionDisposition.EXECUTE_DIRECTLY ->
+                    AutomationOutcome(false, "Action is not available in this automation layer.")
+            }
         }
+        recordAudit(intent, outcome)
+        return outcome
     }
 
     fun getCurrentVolumePercent(): Int {
@@ -212,6 +255,29 @@ class PhoneAutomationManager(
         return AutomationOutcome(true, "Battery is at $pct% ($stateLabel, ${tempC}°C).")
     }
 
+    /**
+     * Reads only what the authorized notification listener already captured.
+     * It never asks Android for more access and reports the real blocker.
+     */
+    fun readRecentNotifications(): AutomationOutcome {
+        if (!com.jarvisai.assistant.services.JarvisNotificationListenerService.connected.value) {
+            return AutomationOutcome(
+                false,
+                "Notification access is not enabled. Grant Notification Access in Android settings to let JARVIS read notifications."
+            )
+        }
+        val items = com.jarvisai.assistant.services.JarvisNotificationListenerService.recentNotifications.value
+        if (items.isEmpty()) {
+            return AutomationOutcome(false, "No notifications available right now.")
+        }
+        val spoken = items.take(5).joinToString(". ") { item ->
+            val app = item.packageName.substringAfterLast('.').replaceFirstChar { it.uppercase() }
+            val body = item.title.ifBlank { item.text }.take(60)
+            "$app: $body"
+        }
+        return AutomationOutcome(true, "You have ${items.size} recent notifications. $spoken")
+    }
+
     private fun openWifiPanel(): AutomationOutcome {
         val intent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             Intent(Settings.Panel.ACTION_WIFI)
@@ -293,15 +359,20 @@ class PhoneAutomationManager(
     }
 
     fun executeConfirmedCall(target: String): AutomationOutcome {
-        val sanitized = target.filter { it.isDigit() || it == '+' }
+        val sanitized = DeviceActionPolicy.sanitizedPhoneTarget(target)
         val hasCallPerm = ContextCompat.checkSelfPermission(context, Manifest.permission.CALL_PHONE) ==
             PackageManager.PERMISSION_GRANTED
-        val action = if (hasCallPerm && sanitized.isNotEmpty()) Intent.ACTION_CALL else Intent.ACTION_DIAL
+        val mode = DeviceActionPolicy.callLaunchMode(hasCallPerm, target)
+        val action = if (mode == CallLaunchMode.DIRECT_CALL) Intent.ACTION_CALL else Intent.ACTION_DIAL
         val intent = Intent(action, Uri.parse("tel:${Uri.encode(sanitized.ifEmpty { target })}")).apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
-        context.startActivity(intent)
-        return AutomationOutcome(true, if (action == Intent.ACTION_CALL) "Calling $target..." else "Opened dialer for $target.")
+        return runCatching {
+            context.startActivity(intent)
+            AutomationOutcome(true, if (action == Intent.ACTION_CALL) "Calling $target..." else "Opened dialer for $target.")
+        }.getOrElse { err ->
+            AutomationOutcome(false, "Could not open the dialer or place the call: ${err.message ?: "no activity available"}")
+        }
     }
 
     fun executeConfirmedSms(recipient: String, body: String): AutomationOutcome {
@@ -309,12 +380,16 @@ class PhoneAutomationManager(
             putExtra("sms_body", body)
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
-        context.startActivity(intent)
-        return AutomationOutcome(true, "Opened messaging composer for $recipient with your message pre-filled.")
+        return runCatching {
+            context.startActivity(intent)
+            AutomationOutcome(true, "Opened messaging composer for $recipient with your message pre-filled.")
+        }.getOrElse { err ->
+            AutomationOutcome(false, "Could not open a messaging composer: ${err.message ?: "no SMS app available"}")
+        }
     }
 
     fun executeConfirmedWhatsAppVideoCall(target: String): AutomationOutcome {
-        val digits = target.filter { it.isDigit() || it == '+' }
+        val digits = DeviceActionPolicy.sanitizedPhoneTarget(target)
         if (digits.replace("+", "").length >= 7) {
             val chatUri = Uri.parse("https://wa.me/${digits.trimStart('+')}")
             val appIntent = Intent(Intent.ACTION_VIEW, chatUri).apply {
