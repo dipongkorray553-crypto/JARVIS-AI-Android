@@ -71,6 +71,7 @@ import com.jarvisai.assistant.services.WakeWordPolicy
 import com.jarvisai.assistant.ui.components.*
 import com.jarvisai.assistant.ui.theme.JarvisColors
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -1021,6 +1022,15 @@ fun ChatScreen(
     val isSpeaking by chatViewModel.isSpeaking.collectAsState()
     val pendingMemory by chatViewModel.pendingMemoryCandidates.collectAsState()
     var input by remember { mutableStateOf("") }
+    val listState = rememberLazyListState()
+    val scope = rememberCoroutineScope()
+    val itemCount = messages.size + if (uiState.isGenerating) 1 else 0
+    // Follow new messages only while the user is already at the bottom.
+    LaunchedEffect(itemCount) {
+        if (itemCount > 0 && !listState.canScrollForward) {
+            listState.animateScrollToItem(itemCount - 1)
+        }
+    }
 
     DisposableEffect(chatViewModel) {
         onDispose { chatViewModel.stopVoiceCapture() }
@@ -1124,6 +1134,7 @@ fun ChatScreen(
             }
 
             LazyColumn(
+                state = listState,
                 modifier = Modifier
                     .weight(1f)
                     .padding(horizontal = 12.dp),
@@ -1144,36 +1155,42 @@ fun ChatScreen(
                 }
 
                 items(messages, key = { it.id }) { msg ->
-                    val isUser = msg.role == "user"
-                    GlassCard(
-                        borderColor = if (isUser) JarvisColors.ElectricPurple.copy(alpha = 0.6f) else JarvisColors.NeonCyan.copy(alpha = 0.45f)
-                    ) {
-                        Text(
-                            text = if (isUser) "YOU" else "JARVIS (${msg.providerName ?: "AI"})",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = if (isUser) JarvisColors.ElectricPurple else JarvisColors.NeonCyan
-                        )
-                        Spacer(Modifier.height(4.dp))
-                        Text(msg.content, style = MaterialTheme.typography.bodyLarge)
-                    }
+                    ChatBubble(
+                        role = msg.role,
+                        content = msg.content,
+                        providerLabel = msg.providerName
+                    )
                 }
 
                 if (uiState.isGenerating) {
                     item {
-                        GlassCard(borderColor = JarvisColors.NeonCyan) {
-                            Text("JARVIS (STREAMING...)", style = MaterialTheme.typography.labelMedium)
-                            Spacer(Modifier.height(4.dp))
-                            Text(
-                                uiState.streamingBuffer.ifBlank { "Connecting to ${settings.activeProvider.displayName}..." },
-                                style = MaterialTheme.typography.bodyLarge
+                        Column {
+                            ChatBubble(
+                                role = "assistant",
+                                content = uiState.streamingBuffer.ifBlank {
+                                    "Connecting to ${settings.activeProvider.displayName}…"
+                                },
+                                providerLabel = settings.activeProvider.displayName,
+                                streaming = true
                             )
-                            Spacer(Modifier.height(8.dp))
+                            Spacer(Modifier.height(6.dp))
                             LinearProgressIndicator(
                                 modifier = Modifier.fillMaxWidth(),
                                 color = JarvisColors.NeonCyan
                             )
                         }
                     }
+                }
+            }
+
+            if (listState.canScrollForward) {
+                TextButton(
+                    onClick = {
+                        scope.launch { listState.animateScrollToItem((itemCount - 1).coerceAtLeast(0)) }
+                    },
+                    modifier = Modifier.align(Alignment.CenterHorizontally)
+                ) {
+                    Text("↓ Latest", color = JarvisColors.NeonCyan, fontSize = 11.sp)
                 }
             }
 
@@ -1245,6 +1262,7 @@ fun VoiceAssistantScreen(
     val lowPower by OrbStateBus.lowPower.collectAsState()
     val voiceStatus by chatViewModel.voiceStatus.collectAsState()
     val voiceSession by chatViewModel.voiceSession.collectAsState()
+    val wakeStatus by ServiceStatusBus.wake.collectAsState()
 
     DisposableEffect(chatViewModel) {
         onDispose { chatViewModel.stopVoiceCapture() }
@@ -1269,22 +1287,40 @@ fun VoiceAssistantScreen(
 
             Spacer(Modifier.weight(0.5f))
 
-            JarvisReactorOrb(
-                size = 240.dp,
-                isActive = isListening || isSpeaking || uiState.isGenerating,
-                state = orbState,
-                lowPower = lowPower,
-                rmsLevel = rmsLevel,
-                onClick = {
-                    if (isListening) {
-                        chatViewModel.stopVoiceCapture()
-                    } else if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
-                        chatViewModel.startVoiceCapture(autoSendAndSpeak = true)
-                    } else {
-                        micLauncher.launch(Manifest.permission.RECORD_AUDIO)
-                    }
-                }
+            // Unified brain surface driven by real session/wake state; tap keeps
+            // the original microphone action.
+            val voiceBrainState = BrainStateMapper.map(
+                BrainStateInput(
+                    orbVisualState = orbState,
+                    voicePhase = voiceSession.phase,
+                    wakeServiceState = wakeStatus.state,
+                    partialTranscript = partial,
+                    isGenerating = uiState.isGenerating,
+                    isSpeaking = isSpeaking,
+                    hasError = uiState.errorBanner != null
+                )
             )
+            Box(
+                modifier = Modifier
+                    .size(240.dp)
+                    .clip(CircleShape)
+                    .clickable {
+                        if (isListening) {
+                            chatViewModel.stopVoiceCapture()
+                        } else if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+                            chatViewModel.startVoiceCapture(autoSendAndSpeak = true)
+                        } else {
+                            micLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                        }
+                    }
+            ) {
+                BrainSurface(
+                    state = voiceBrainState,
+                    waveform = rmsLevel,
+                    lowPerformance = lowPower,
+                    modifier = Modifier.fillMaxSize()
+                )
+            }
 
             Spacer(Modifier.height(24.dp))
 
@@ -1338,6 +1374,88 @@ fun VoiceAssistantScreen(
                         color = JarvisColors.TextSecondary
                     )
                 }
+            }
+
+            Spacer(Modifier.height(12.dp))
+
+            // ---------- Persistent (always-on) voice mode ----------
+            // This controls the real foreground microphone service, not just a visual toggle.
+            GlassCard(
+                borderColor = if (VoicePresentation.isPersistentMode(wakeStatus.state)) {
+                    JarvisColors.NeonCyan.copy(alpha = 0.6f)
+                } else {
+                    JarvisColors.GlassBorder
+                }
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text("Persistent voice", style = MaterialTheme.typography.titleMedium)
+                        Text(
+                            text = "${VoicePresentation.wakeLabel(wakeStatus.state)} · ${wakeStatus.detail}",
+                            fontSize = 11.sp,
+                            color = JarvisColors.TextSecondary,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    Switch(
+                        checked = settings.wakeWordEnabled,
+                        onCheckedChange = { enabled ->
+                            settingsViewModel.setWakeWordEnabled(enabled)
+                            if (enabled) JarvisServiceController.startWake(context)
+                            else JarvisServiceController.stopWake(context)
+                        }
+                    )
+                }
+                Spacer(Modifier.height(6.dp))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    StatusDot(
+                        active = VoicePresentation.isMicActive(voiceSession.phase),
+                        activeColor = JarvisColors.DangerRed,
+                        label = "Microphone"
+                    )
+                    Spacer(Modifier.width(12.dp))
+                    StatusDot(
+                        active = VoicePresentation.isPersistentMode(wakeStatus.state),
+                        activeColor = JarvisColors.NeonCyan,
+                        label = "Background service"
+                    )
+                    Spacer(Modifier.weight(1f))
+                    StatusDot(active = !lowPower, activeColor = JarvisColors.SuccessGreen, label = if (lowPower) "Low power" else "Normal power")
+                }
+                if (VoicePresentation.isPersistentMode(wakeStatus.state)) {
+                    Spacer(Modifier.height(8.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(
+                            modifier = Modifier.weight(1f),
+                            onClick = {
+                                if (wakeStatus.state == AssistantServiceState.PAUSED) {
+                                    JarvisServiceController.resumeWake(context)
+                                } else {
+                                    JarvisServiceController.pauseWake(context)
+                                }
+                            }
+                        ) {
+                            Text(
+                                if (wakeStatus.state == AssistantServiceState.PAUSED) "Resume" else "Pause",
+                                color = JarvisColors.TextPrimary
+                            )
+                        }
+                        OutlinedButton(
+                            modifier = Modifier.weight(1f),
+                            onClick = {
+                                JarvisServiceController.stopWake(context)
+                                settingsViewModel.setWakeWordEnabled(false)
+                            }
+                        ) { Text("Stop", color = JarvisColors.DangerRed) }
+                    }
+                }
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    "Android may restrict microphone access while JARVIS is in the background or the screen is locked; battery saver slows listening. Voice cannot restart after Force Stop.",
+                    fontSize = 10.sp,
+                    color = JarvisColors.TextSecondary
+                )
             }
 
             Spacer(Modifier.weight(0.7f))
@@ -1448,10 +1566,23 @@ fun HolographicOrbScreen(
             JarvisTopBar(title = "Holographic Orb & Wake-Word", onBack = onBack)
 
             Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
-                JarvisReactorOrb(
-                    size = 160.dp,
-                    state = if (orbStatus.state == AssistantServiceState.STOPPED && orbState == OrbVisualState.IDLE) OrbVisualState.STOPPED else orbState,
-                    lowPower = lowPower
+                // Same BrainSurface as the dashboard, mapped from the real orb/wake state.
+                val orbBrainState = BrainStateMapper.map(
+                    BrainStateInput(
+                        orbVisualState = if (
+                            orbStatus.state == AssistantServiceState.STOPPED &&
+                            orbState == OrbVisualState.IDLE
+                        ) OrbVisualState.STOPPED else orbState,
+                        voicePhase = com.jarvisai.assistant.voice.VoiceSessionPhase.IDLE,
+                        wakeServiceState = wakeStatus.state,
+                        isSpeaking = orbState == OrbVisualState.SPEAKING || orbState == OrbVisualState.RESPONDING
+                    )
+                )
+                BrainSurface(
+                    state = orbBrainState,
+                    waveform = 0f,
+                    lowPerformance = lowPower,
+                    modifier = Modifier.size(160.dp)
                 )
             }
             Text(

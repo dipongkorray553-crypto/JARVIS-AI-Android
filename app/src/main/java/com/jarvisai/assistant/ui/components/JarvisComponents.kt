@@ -1599,6 +1599,46 @@ fun jarvisLauncherTileSpecs(): List<LauncherTileSpec> = listOf(
 )
 
 /** -------------------------------------------------------------------------- */
+/**  S2 CHAT PRESENTATION                                                       */
+/** -------------------------------------------------------------------------- */
+
+/**
+ * Role-distinct chat bubble with an honest provider label and a streaming
+ * caret. It renders only the text it is given - no simulated messages.
+ */
+@Composable
+fun ChatBubble(
+    role: String,
+    content: String,
+    modifier: Modifier = Modifier,
+    providerLabel: String? = null,
+    streaming: Boolean = false
+) {
+    val isUser = role == "user"
+    val accent = if (isUser) JarvisColors.ElectricPurple else JarvisColors.NeonCyan
+    val title = if (isUser) "YOU" else providerLabel?.let { "JARVIS · $it" } ?: "JARVIS"
+    GlassCard(
+        modifier = modifier,
+        borderColor = accent.copy(alpha = if (isUser) 0.6f else 0.45f)
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.labelMedium,
+                color = accent,
+                maxLines = 1,
+                modifier = Modifier.weight(1f)
+            )
+            if (streaming) {
+                Text("▍", color = accent, fontSize = 12.sp)
+            }
+        }
+        Spacer(Modifier.height(4.dp))
+        Text(content, style = MaterialTheme.typography.bodyLarge)
+    }
+}
+
+/** -------------------------------------------------------------------------- */
 /**  T1 SHARED DESIGN-SYSTEM COMPONENTS (additive, no behavior changes)         */
 /** -------------------------------------------------------------------------- */
 
