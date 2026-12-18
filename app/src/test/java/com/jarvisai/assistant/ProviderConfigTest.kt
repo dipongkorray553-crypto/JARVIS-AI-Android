@@ -11,11 +11,20 @@ import org.junit.Test
 class ProviderConfigTest {
 
     @Test
-    fun allSevenProvidersAreConfiguredWithDistinctSlots() {
-        assertEquals(7, AiProviderType.entries.size)
+    fun allEightProvidersAreConfiguredWithDistinctSlots() {
+        assertEquals(8, AiProviderType.entries.size)
         val slots = AiProviderType.entries.map { SecretStore.providerSlot(it.id) }.toSet()
-        assertEquals(7, slots.size)
+        assertEquals(8, slots.size)
         assertNotEquals(SecretStore.SLOT_ELEVENLABS, slots.first())
+    }
+
+    @Test
+    fun termuxLocalProviderDefaultsToLoopbackGateway() {
+        val provider = AiProviderType.TERMUX_LOCAL
+        assertEquals("termux_local", provider.id)
+        assertEquals("http://127.0.0.1:3001/v1", provider.defaultBaseUrl)
+        assertEquals("", provider.defaultModel)
+        assertEquals("http://127.0.0.1:3001/v1", AiProviderType.fromId("termux_local").defaultBaseUrl)
     }
 
     @Test
