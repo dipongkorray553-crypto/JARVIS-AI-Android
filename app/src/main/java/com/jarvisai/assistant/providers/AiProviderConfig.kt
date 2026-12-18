@@ -89,6 +89,15 @@ enum class AiProviderType(
         suggestedModels = listOf("llama-3.3-70b", "llama3.1-8b"),
         supportsStreaming = true,
         description = "Wafer-scale inference engine delivering instant voice-assistant responses."
+    ),
+    TERMUX_LOCAL(
+        id = "termux_local",
+        displayName = "Termux Local Server",
+        defaultBaseUrl = "http://127.0.0.1:3001/v1",
+        defaultModel = "",
+        suggestedModels = emptyList(),
+        supportsStreaming = true,
+        description = "OpenAI-compatible server (e.g. FreeLLMAPI) running on the same device via Termux. No API key required; an optional gateway token can be stored."
     );
 
     companion object {
