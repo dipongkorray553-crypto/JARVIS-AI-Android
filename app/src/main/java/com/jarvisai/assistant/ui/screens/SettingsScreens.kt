@@ -835,6 +835,21 @@ fun UserMemorySettingsScreen(
     var editValue by remember { mutableStateOf("") }
     var editProject by remember { mutableStateOf("") }
     var showForgetAll by remember { mutableStateOf(false) }
+    var memoryQuery by remember { mutableStateOf("") }
+    var memorySource by remember { mutableStateOf<String?>(null) }
+    var pendingDelete by remember { mutableStateOf<MemoryFactEntity?>(null) }
+    val memoryRows = facts.map {
+        MemoryFilter.Row(
+            id = it.id.toString(),
+            key = it.factKey,
+            value = it.factValue,
+            source = it.source,
+            updatedAt = it.updatedAt,
+            enabled = it.enabled
+        )
+    }
+    val filteredFacts = MemoryFilter.filter(memoryRows, memoryQuery, memorySource)
+        .mapNotNull { row -> facts.firstOrNull { it.id.toString() == row.id } }
 
     JarvisHudBackground {
         Column(modifier = Modifier.fillMaxSize()) {
@@ -945,6 +960,14 @@ fun UserMemorySettingsScreen(
                             modifier = Modifier.fillMaxWidth(),
                             singleLine = true
                         )
+                        if (MemoryFilter.isDuplicateKey(memoryRows, keyInput)) {
+                            Spacer(Modifier.height(4.dp))
+                            Text(
+                                "A memory with this key exists; storing will update it.",
+                                fontSize = 11.sp,
+                                color = JarvisColors.WarningAmber
+                            )
+                        }
                         Spacer(Modifier.height(8.dp))
                         Button(onClick = {
                             productivityViewModel.addMemoryFact(keyInput, valInput, projectInput)
@@ -957,7 +980,60 @@ fun UserMemorySettingsScreen(
                     }
                 }
 
-                items(facts, key = { it.id }) { fact ->
+                item {
+                    GlassCard {
+                        Text("PERSISTENT MEMORY", style = MaterialTheme.typography.labelMedium)
+                        Spacer(Modifier.height(4.dp))
+                        Text(
+                            "These are durable, user-approved facts - separate from conversation history. Only enabled facts are shared with the AI while memory is on.",
+                            fontSize = 11.sp,
+                            color = JarvisColors.TextSecondary
+                        )
+                        Spacer(Modifier.height(8.dp))
+                        OutlinedTextField(
+                            value = memoryQuery,
+                            onValueChange = { memoryQuery = it },
+                            label = { Text("Search memories") },
+                            modifier = Modifier.fillMaxWidth(),
+                            singleLine = true
+                        )
+                        Spacer(Modifier.height(6.dp))
+                        Row(
+                            modifier = Modifier.horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            FilterChip(
+                                selected = memorySource == null,
+                                onClick = { memorySource = null },
+                                label = { Text("All") }
+                            )
+                            MemoryFilter.sources(memoryRows).forEach { source ->
+                                FilterChip(
+                                    selected = memorySource == source,
+                                    onClick = {
+                                        memorySource = if (memorySource == source) null else source
+                                    },
+                                    label = { Text(source) }
+                                )
+                            }
+                        }
+                    }
+                }
+
+                if (filteredFacts.isEmpty()) {
+                    item {
+                        EmptyState(
+                            title = if (facts.isEmpty()) "No memories yet" else "No memories match",
+                            hint = if (facts.isEmpty()) {
+                                "Facts you approve will appear here."
+                            } else {
+                                "Try another word or clear the filter."
+                            }
+                        )
+                    }
+                }
+
+                items(filteredFacts, key = { it.id }) { fact ->
                     GlassCard {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Checkbox(
@@ -969,6 +1045,11 @@ fun UserMemorySettingsScreen(
                                 Text(fact.factValue, style = MaterialTheme.typography.bodyMedium)
                                 Text(
                                     "Source: ${fact.source} • Confidence: ${(fact.confidence.coerceIn(0.0, 1.0) * 100).toInt()}%",
+                                    fontSize = 10.sp,
+                                    color = JarvisColors.TextSecondary
+                                )
+                                Text(
+                                    "Updated: ${android.text.format.DateFormat.format("yyyy-MM-dd HH:mm", fact.updatedAt)}",
                                     fontSize = 10.sp,
                                     color = JarvisColors.TextSecondary
                                 )
@@ -995,7 +1076,7 @@ fun UserMemorySettingsScreen(
                             }) {
                                 Icon(Icons.Default.Edit, contentDescription = "Edit", tint = JarvisColors.NeonCyan)
                             }
-                            IconButton(onClick = { productivityViewModel.deleteMemoryFact(fact) }) {
+                            IconButton(onClick = { pendingDelete = fact }) {
                                 Icon(Icons.Default.Delete, contentDescription = "Delete", tint = JarvisColors.DangerRed)
                             }
                         }
@@ -1003,6 +1084,29 @@ fun UserMemorySettingsScreen(
                 }
             }
         }
+    }
+
+    pendingDelete?.let { fact ->
+        AlertDialog(
+            onDismissRequest = { pendingDelete = null },
+            containerColor = JarvisColors.SurfaceDark,
+            title = { Text("Delete this memory?", color = JarvisColors.DangerRed) },
+            text = {
+                Text(
+                    "${fact.factKey}: ${fact.factValue}\n\nThis permanently removes it from persistent memory.",
+                    color = JarvisColors.TextPrimary
+                )
+            },
+            confirmButton = {
+                Button(onClick = {
+                    productivityViewModel.deleteMemoryFact(fact)
+                    pendingDelete = null
+                }) { Text("Delete", color = JarvisColors.DangerRed) }
+            },
+            dismissButton = {
+                OutlinedButton(onClick = { pendingDelete = null }) { Text("Cancel") }
+            }
+        )
     }
 
     editingFact?.let { fact ->

@@ -418,6 +418,11 @@ fun VisionCameraScreen(onBack: () -> Unit) {
             }
             if (ocrText.isNotBlank()) Text("OCR · on device: $ocrText", color = JarvisColors.TextPrimary, style = MaterialTheme.typography.bodySmall, maxLines = 3)
             Text("MIC ${if (micListening) "ON" else "OFF"} · Frames stay on device. No identity or emotion recognition. Object labels come from the on-device ML Kit model.", color = JarvisColors.TextSecondary, style = MaterialTheme.typography.labelSmall)
+            Text(
+                "AI provider image understanding is not available: the current provider layer sends text only, so JARVIS never claims to have 'seen' a picture. Faces, objects and text are analysed on device.",
+                color = JarvisColors.TextSecondary,
+                style = MaterialTheme.typography.labelSmall
+            )
         }
     }
 }
