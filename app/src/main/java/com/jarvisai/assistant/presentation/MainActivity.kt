@@ -8,11 +8,15 @@ import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.material3.Surface
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
@@ -53,6 +57,22 @@ class MainActivity : ComponentActivity() {
                     val automationVm: AutomationViewModel = koinViewModel()
 
                     val settings by settingsVm.settings.collectAsState()
+                    val providerConfigs by settingsVm.providerConfigs.collectAsState()
+                    val activeProviderModel = providerConfigs
+                        .firstOrNull { it.type == settings.activeProvider }?.model
+                        ?.ifBlank { settings.activeProvider.defaultModel }
+                        ?: settings.activeProvider.defaultModel
+
+                    val lifecycleOwner = LocalLifecycleOwner.current
+                    DisposableEffect(lifecycleOwner, chatVm) {
+                        val observer = LifecycleEventObserver { _, event ->
+                            if (event == Lifecycle.Event.ON_STOP) {
+                                chatVm.handleAppBackground()
+                            }
+                        }
+                        lifecycleOwner.lifecycle.addObserver(observer)
+                        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+                    }
 
                     val externalRoute by externalNavigation.collectAsState()
                     LaunchedEffect(externalRoute) {
@@ -124,7 +144,19 @@ class MainActivity : ComponentActivity() {
                         composable(JarvisRoutes.HOME) {
                             HomeDashboardScreen(
                                 settings = settings,
+                                providerModel = activeProviderModel,
                                 chatViewModel = chatVm,
+                                productivityViewModel = productivityVm,
+                                onNavigate = { navController.navigate(it) },
+                                onOpenModuleLauncher = { navController.navigate(JarvisRoutes.MODULE_LAUNCHER) },
+                                onAvatarModeSelected = { mode -> settingsVm.setAvatarMode(mode) }
+                            )
+                        }
+
+                        composable(JarvisRoutes.MODULE_LAUNCHER) {
+                            ModuleLauncherScreen(
+                                settings = settings,
+                                onBack = { navController.popBackStack() },
                                 onNavigate = { navController.navigate(it) }
                             )
                         }
@@ -142,6 +174,7 @@ class MainActivity : ComponentActivity() {
                             VoiceAssistantScreen(
                                 settings = settings,
                                 chatViewModel = chatVm,
+                                settingsViewModel = settingsVm,
                                 onBack = { navController.popBackStack() }
                             )
                         }

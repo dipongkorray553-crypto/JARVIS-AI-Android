@@ -21,6 +21,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -57,7 +58,7 @@ fun HolographicBrain(
         }.getOrNull()
     }
     var frameTime by remember { mutableIntStateOf(0) }
-    val frameInterval = if (state == OrbVisualState.PROCESSING) 66L else 120L
+    val frameInterval = if (state == OrbVisualState.PROCESSING || state == OrbVisualState.REASONING) 66L else 120L
     LaunchedEffect(movie, state, lowPower) {
         val duration = movie?.duration() ?: 0
         if (movie != null && duration > 0 && !lowPower && state != OrbVisualState.OFFLINE && state != OrbVisualState.STOPPED) {
@@ -71,22 +72,52 @@ fun HolographicBrain(
     }
 
     val rotationDuration = if (lowPower) 18_000 else when (state) {
-        OrbVisualState.PROCESSING, OrbVisualState.ANALYZING -> 1_400
+        OrbVisualState.PROCESSING, OrbVisualState.ANALYZING, OrbVisualState.REASONING -> 1_400
         OrbVisualState.VISION -> 5_000
         OrbVisualState.THINKING -> 3_200
+        OrbVisualState.WAKE_WORD -> 5_000
         OrbVisualState.LISTENING, OrbVisualState.RESPONDING, OrbVisualState.SPEAKING -> 4_000
         else -> 10_000
     }
     var rotation by remember { mutableFloatStateOf(0f) }
-    val animationInterval = if (lowPower) 200L else 66L
+    // Real active display mode, bucketed to 60/90/120/144. Never a claim that
+    // the device *renders* that rate - only that its display reports it.
+    val refreshBucket = remember(context) {
+        val rate = runCatching {
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
+                context.display?.refreshRate
+            } else {
+                @Suppress("DEPRECATION")
+                (context.getSystemService(android.content.Context.WINDOW_SERVICE) as android.view.WindowManager)
+                    .defaultDisplay.refreshRate
+            }
+        }.getOrNull() ?: 60f
+        DisplayRefreshRate.bucket(rate)
+    }
     LaunchedEffect(state, lowPower, rotationDuration) {
         if (state == OrbVisualState.OFFLINE || state == OrbVisualState.STOPPED) {
             rotation = 0f
             return@LaunchedEffect
         }
-        while (true) {
-            delay(animationInterval)
-            rotation = (rotation + 360f * animationInterval / rotationDuration).mod(360f)
+        if (lowPower) {
+            while (true) {
+                delay(200L)
+                rotation = (rotation + 360f * 200f / rotationDuration).mod(360f)
+            }
+        } else {
+            // Frame-clock driven: pacing follows the display's actual vsync
+            // instead of a hardcoded interval, so high-refresh panels are not
+            // artificially capped. Elapsed time keeps speed constant on jank.
+            var lastFrameNanos = 0L
+            while (true) {
+                withFrameNanos { frameTime ->
+                    if (lastFrameNanos != 0L) {
+                        val deltaMs = ((frameTime - lastFrameNanos) / 1_000_000L).coerceIn(1L, 64L)
+                        rotation = (rotation + 360f * deltaMs / rotationDuration).mod(360f)
+                    }
+                    lastFrameNanos = frameTime
+                }
+            }
         }
     }
     val breath = ((kotlin.math.sin(Math.toRadians(rotation.toDouble() - 90.0)) + 1.0) / 2.0).toFloat()
@@ -94,7 +125,9 @@ fun HolographicBrain(
     val accent = when (state) {
         OrbVisualState.ERROR -> Color(0xFFFFA34D)
         OrbVisualState.OFFLINE, OrbVisualState.STOPPED -> Color(0xFF6B9AC4)
-        OrbVisualState.LISTENING, OrbVisualState.RESPONDING, OrbVisualState.SPEAKING, OrbVisualState.VISION, OrbVisualState.ANALYZING -> JarvisColors.NeonCyan
+        OrbVisualState.LISTENING, OrbVisualState.RESPONDING, OrbVisualState.SPEAKING,
+        OrbVisualState.VISION, OrbVisualState.ANALYZING, OrbVisualState.WAKE_WORD -> JarvisColors.NeonCyan
+        OrbVisualState.REASONING -> Color(0xFFB18CFF)
         else -> Color(0xFF39A7FF)
     }
     val dynamic = !lowPower && state != OrbVisualState.OFFLINE && state != OrbVisualState.STOPPED
@@ -131,7 +164,9 @@ fun HolographicBrain(
                 OrbVisualState.LISTENING -> 0.2f + waveform.coerceIn(0f, 1f) * 0.72f
                 OrbVisualState.RESPONDING, OrbVisualState.SPEAKING -> 0.48f + breath * 0.42f
                 OrbVisualState.PROCESSING, OrbVisualState.ANALYZING -> 0.58f + breath * 0.4f
+                OrbVisualState.REASONING -> 0.52f + breath * 0.46f
                 OrbVisualState.VISION -> 0.35f + breath * 0.4f
+                OrbVisualState.WAKE_WORD -> 0.24f + breath * 0.28f
                 OrbVisualState.THINKING -> 0.28f + breath * 0.55f
                 OrbVisualState.ERROR -> 0.38f
                 OrbVisualState.OFFLINE, OrbVisualState.STOPPED -> 0.18f
@@ -144,21 +179,65 @@ fun HolographicBrain(
                     color = accent.copy(alpha = lineAlpha * pulse),
                     start = nodeAt(from),
                     end = nodeAt(to),
-                    strokeWidth = if (state == OrbVisualState.PROCESSING) 1.5.dp.toPx() else 0.9.dp.toPx()
+                    strokeWidth = if (state == OrbVisualState.PROCESSING || state == OrbVisualState.REASONING) 1.5.dp.toPx() else 0.9.dp.toPx()
                 )
             }
             neuralNodes.indices.forEach { index ->
                 val point = nodeAt(index)
                 val activePulse = if (dynamic) 0.65f + 0.35f * kotlin.math.sin(Math.toRadians((rotation * 1.4f + index * 45f).toDouble()).toFloat()) else 0.4f
+                // Layered glow beneath each node gives depth without heavy blur passes.
+                drawCircle(
+                    color = JarvisColors.NeonCyan.copy(alpha = activePulse * lineAlpha * 0.18f),
+                    radius = 6.dp.toPx(),
+                    center = point
+                )
                 drawCircle(
                     color = if (state == OrbVisualState.ERROR && index % 4 == 0) accent.copy(alpha = activePulse) else JarvisColors.NeonCyan.copy(alpha = activePulse * lineAlpha),
-                    radius = (if (state == OrbVisualState.PROCESSING) 2.2f else 1.5f).dp.toPx(),
+                    radius = (if (state == OrbVisualState.PROCESSING || state == OrbVisualState.REASONING) 2.2f else 1.5f).dp.toPx(),
                     center = point
                 )
             }
 
+            // Rotating energy rings at different speeds and radii for depth.
+            repeat(DisplayRefreshRate.ringBudget(refreshBucket, lowPower)) { ring ->
+                val ringRotation = rotation * (if (ring == 0) 1f else -0.6f)
+                drawArc(
+                    color = accent.copy(alpha = (if (dynamic) 0.18f + intensity * 0.5f else 0.14f) * (1f - ring * 0.4f)),
+                    startAngle = ringRotation,
+                    sweepAngle = 110f + breath * 60f,
+                    useCenter = false,
+                    topLeft = androidx.compose.ui.geometry.Offset(
+                        size.width * (0.10f + ring * 0.05f),
+                        size.height * (0.10f + ring * 0.05f)
+                    ),
+                    size = androidx.compose.ui.geometry.Size(
+                        size.width * (0.80f - ring * 0.10f),
+                        size.height * (0.80f - ring * 0.10f)
+                    ),
+                    style = Stroke(
+                        width = (1.1f - ring * 0.3f).dp.toPx(),
+                        cap = androidx.compose.ui.graphics.StrokeCap.Round
+                    )
+                )
+            }
+
+            // Speaking waveform ring driven by the real TTS state and mic amplitude.
+            if (state == OrbVisualState.SPEAKING || state == OrbVisualState.RESPONDING) {
+                val points = 48
+                val path = androidx.compose.ui.graphics.Path()
+                for (i in 0..points) {
+                    val angle = Math.toRadians(i * 360.0 / points).toFloat()
+                    val amplitude = (0.02f + 0.05f * (waveform * 0.6f + breath * 0.4f)) * size.minDimension
+                    val radius = size.minDimension * 0.36f + amplitude * kotlin.math.sin(i * 0.8f + rotation * 0.1f)
+                    val x = center.x + radius * kotlin.math.cos(angle)
+                    val y = center.y + radius * kotlin.math.sin(angle)
+                    if (i == 0) path.moveTo(x, y) else path.lineTo(x, y)
+                }
+                drawPath(path, color = accent.copy(alpha = 0.55f), style = Stroke(1.4.dp.toPx()))
+            }
+
             // Sparse orbit particles sit around the supplied holographic projection.
-            repeat(if (lowPower) 4 else 10) { index ->
+            repeat(DisplayRefreshRate.particleBudget(refreshBucket, lowPower)) { index ->
                 val angle = Math.toRadians(rotation.toDouble() + index * 36.0).toFloat()
                 val particle = androidx.compose.ui.geometry.Offset(
                     size.width * (0.5f + 0.46f * kotlin.math.cos(angle)),
@@ -166,7 +245,7 @@ fun HolographicBrain(
                 )
                 drawCircle(
                     color = accent.copy(alpha = if (dynamic) 0.28f + intensity * 0.48f else 0.2f),
-                    radius = (if (state == OrbVisualState.PROCESSING) 2f else 1.2f).dp.toPx(),
+                    radius = (if (state == OrbVisualState.PROCESSING || state == OrbVisualState.REASONING) 2f else 1.2f).dp.toPx(),
                     center = particle
                 )
             }

@@ -6,6 +6,7 @@ import com.jarvisai.assistant.automation.AutomationOutcome
 import com.jarvisai.assistant.automation.PendingSensitiveAction
 import com.jarvisai.assistant.automation.PhoneAutomationManager
 import com.jarvisai.assistant.data.preferences.AppSettingsStore
+import com.jarvisai.assistant.data.preferences.AssistantAvatarMode
 import com.jarvisai.assistant.data.preferences.AssistantLanguage
 import com.jarvisai.assistant.data.preferences.JarvisSettings
 import com.jarvisai.assistant.data.repository.ChatRepository
@@ -23,8 +24,12 @@ import com.jarvisai.assistant.domain.AssistantIntent
 import com.jarvisai.assistant.domain.AssistantAgent
 import com.jarvisai.assistant.domain.CognitiveBrain
 import com.jarvisai.assistant.domain.CognitivePlan
+import com.jarvisai.assistant.domain.DeviceActionPolicy
+import com.jarvisai.assistant.domain.cognitive.CognitiveOrchestrator
+import com.jarvisai.assistant.domain.cognitive.LocalKnowledgeItem
 import com.jarvisai.assistant.domain.PersonalizationReply
 import com.jarvisai.assistant.domain.PersonalizationSettings
+import com.jarvisai.assistant.network.EndpointSecurity
 import com.jarvisai.assistant.network.ElevenLabsClient
 import com.jarvisai.assistant.network.ElevenLabsRemoteVoice
 import com.jarvisai.assistant.network.LlmChatClient
@@ -36,12 +41,19 @@ import com.jarvisai.assistant.providers.AiProviderType
 import com.jarvisai.assistant.providers.ProviderRuntimeConfig
 import com.jarvisai.assistant.security.PersonalizationStore
 import com.jarvisai.assistant.security.SecretStore
+import com.jarvisai.assistant.services.ServiceStatusBus
+import com.jarvisai.assistant.services.WakeWordPhase
+import com.jarvisai.assistant.services.WakeWordPolicy
 import com.jarvisai.assistant.ui.components.OrbStateBus
 import com.jarvisai.assistant.ui.components.OrbStateReducer
+import com.jarvisai.assistant.ui.components.OrbVisualState
+import com.jarvisai.assistant.ui.components.TermuxConnectionBus
+import com.jarvisai.assistant.voice.MicOwner
 import com.jarvisai.assistant.voice.TtsVoiceOption
 import com.jarvisai.assistant.voice.VoiceEnginePreference
 import com.jarvisai.assistant.voice.VoiceOutputEngine
 import com.jarvisai.assistant.voice.VoiceRecognizerManager
+import com.jarvisai.assistant.voice.VoiceSessionSnapshot
 import com.jarvisai.assistant.voice.VoiceStatusSnapshot
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
@@ -54,6 +66,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 data class ChatUiState(
@@ -104,29 +117,85 @@ class ChatViewModel(
     val ttsEngineNote: StateFlow<String> = voiceOutput.lastEngineNote
     val voiceStatus: StateFlow<VoiceStatusSnapshot> = voiceOutput.voiceStatus
     val availableVoices: StateFlow<List<TtsVoiceOption>> = voiceOutput.availableVoices
+    val voiceSession: StateFlow<VoiceSessionSnapshot> = voiceRecognizer.session
 
     private var streamJob: Job? = null
 
+    // T5.4: guards for the multi-command sequence executor.
+    private var sequenceRunning = false
+    private var sequenceCancelled = false
+    // Synchronous acceptance guard: the coroutine body has suspension points
+    // before sequenceRunning becomes true, so a second utterance could slip in.
+    private var sendInFlight = false
+
+    /** Multi-turn conversation + offline knowledge enrichment (pure, provider-independent). */
+    private val cognitiveOrchestrator = CognitiveOrchestrator()
+
+    /** Multi-turn clarification for incomplete voice commands (T5.3). */
+    private val clarificationEngine = com.jarvisai.assistant.domain.cognitive.ClarificationEngine()
+
     init {
+        // Restore JARVIS's own cognitive context from the last process. This is
+        // provider-independent: it never consults Termux or any cloud model.
         viewModelScope.launch {
-            combine(isListening, isSpeaking, uiState) { listening, speaking, state ->
-                Triple(listening, speaking, state)
-            }.collect { (listening, speaking, state) ->
+            runCatching {
+                val saved = settingsStore.settingsFlow.first().brainStateJson
+                val snapshot = com.jarvisai.assistant.domain.brain.BrainStateSnapshot.decode(saved)
+                if (snapshot != null) {
+                    cognitiveOrchestrator.conversationEngine.restore(
+                        goal = snapshot.goal?.let { name ->
+                            com.jarvisai.assistant.domain.cognitive.ConversationGoal.values()
+                                .firstOrNull { it.name == name }
+                        },
+                        facts = snapshot.facts
+                    )
+                }
+            }
+        }
+        viewModelScope.launch {
+            combine(isListening, isSpeaking, uiState, ServiceStatusBus.wake) { listening, speaking, state, wake ->
+                VoiceUiSignal(listening, speaking, state, wake)
+            }.collect { signal ->
+                val listening = signal.listening
+                val speaking = signal.speaking
+                val state = signal.state
+                val wakePhase = WakeWordPolicy.phaseFor(signal.wake)
+                val wakeOrb = WakeWordPolicy.orbStateFor(wakePhase)
+                val wakeWordListening = wakePhase == WakeWordPhase.LISTENING &&
+                    !listening && !speaking && !state.isGenerating && state.errorBanner == null
+                val chatActive = listening || speaking || state.isGenerating || state.errorBanner != null
                 val next = OrbStateReducer.resolve(
                     isListening = listening,
                     isSpeaking = speaking,
                     isGenerating = state.isGenerating,
                     hasStreamedOutput = state.streamingBuffer.isNotEmpty(),
                     status = state.statusBanner,
-                    hasError = state.errorBanner != null
+                    hasError = state.errorBanner != null,
+                    isWakeWordActive = wakeWordListening,
+                    isReasoning = state.isGenerating && state.streamingBuffer.isEmpty() &&
+                        !state.statusBanner.contains("Researching", ignoreCase = true),
+                    useSpeakingState = true
                 )
-                OrbStateBus.setState(next)
+                // Wake-word phases such as follow-up listening or a recoverable error map to
+                // their own orb visuals when the foreground chat is not driving the orb.
+                val resolved = if (!chatActive && wakeOrb != null) wakeOrb else next
+                val current = OrbStateBus.state.value
+                val preserveVision = !chatActive &&
+                    (current == OrbVisualState.VISION || current == OrbVisualState.ANALYZING)
+                if (!preserveVision) OrbStateBus.setState(resolved)
             }
         }
         viewModelScope.launch {
             rmsLevel.collect { OrbStateBus.setWaveform(it) }
         }
     }
+
+    private data class VoiceUiSignal(
+        val listening: Boolean,
+        val speaking: Boolean,
+        val state: ChatUiState,
+        val wake: com.jarvisai.assistant.services.ServiceStatus
+    )
 
     fun selectConversation(conversationId: Long?) {
         _uiState.value = _uiState.value.copy(
@@ -162,9 +231,32 @@ class ChatViewModel(
 
     fun sendUserMessage(rawText: String, speakReply: Boolean = false) {
         val text = rawText.trim()
-        if (text.isEmpty() || _uiState.value.isGenerating) return
+        // One busy path: no new command, clarification turn or sequence may start
+        // while a multi-command sequence is executing.
+        if (sequenceRunning) {
+            _uiState.value = _uiState.value.copy(
+                statusBanner = "A command sequence is running. Stop it before sending another command."
+            )
+            voiceRecognizer.markProcessingComplete()
+            return
+        }
+        if (text.isEmpty() || _uiState.value.isGenerating) {
+            voiceRecognizer.markProcessingComplete()
+            return
+        }
+        // Closes the launch-to-running window: guards are checked and set
+        // synchronously on the Main thread before any suspension can occur.
+        if (sendInFlight) {
+            _uiState.value = _uiState.value.copy(
+                statusBanner = "Still processing the previous command. Please wait a moment."
+            )
+            voiceRecognizer.markProcessingComplete()
+            return
+        }
+        sendInFlight = true
 
         viewModelScope.launch {
+            try {
             val settings = settingsStore.settingsFlow.first()
             val personalization = personalizationStore.current()
             val selectedAgent = _uiState.value.activeAgent
@@ -186,10 +278,39 @@ class ChatViewModel(
             )
 
             chatRepository.saveMessage(convId, "user", text)
+            // R1: never start or continue clarification while a sequence is active.
+            if (sequenceRunning) {
+                val reply = "A command sequence is running. Stop it before sending another command."
+                chatRepository.saveMessage(convId, "assistant", reply, "Device Automation")
+                _uiState.value = _uiState.value.copy(statusBanner = reply)
+                if (speakReply) voiceOutput.speak(reply)
+                return@launch
+            }
+            // Incomplete sensitive commands (send a message / call) are clarified
+            // first; complete commands and ordinary chat fall through unchanged.
+            if (handleClarificationTurn(text, convId, speakReply, settings)) return@launch
+            cognitiveOrchestrator.observeUserTurn(text)
+            // Persist JARVIS's own context; an LLM provider never owns this.
+            runCatching {
+                val engine = cognitiveOrchestrator.conversationEngine
+                settingsStore.setBrainState(
+                    com.jarvisai.assistant.domain.brain.BrainStateSnapshot(
+                        goal = engine.currentGoal()?.name,
+                        facts = engine.snapshotFacts(),
+                        turnCount = engine.snapshotFacts().size,
+                        updatedAt = System.currentTimeMillis()
+                    ).encode()
+                )
+            }
 
             // Conservative memory suggestions are only proposed; nothing is saved without user confirmation.
+            // Automatic inference is screened so secrets (OTP, passwords, keys, card numbers)
+            // are never proposed for durable storage.
             if (settings.memoryEnabled) {
-                val candidates = cognitiveBrain.memoryInferenceEngine.inferCandidates(text, System.currentTimeMillis())
+                val candidates = com.jarvisai.assistant.domain.brain.MemoryEngine.screenCandidates(
+                    sourceMessage = text,
+                    candidates = cognitiveBrain.memoryInferenceEngine.inferCandidates(text, System.currentTimeMillis())
+                )
                 if (candidates.isNotEmpty()) {
                     val existing = _pendingMemoryCandidates.value
                     _pendingMemoryCandidates.value = existing + candidates.filter { candidate ->
@@ -199,64 +320,111 @@ class ChatViewModel(
             }
 
             // Explicit command chains are validated as a whole, then executed step by step.
+            // Repeated actions are intentional ("volume up" twice = two steps);
+            // replay protection is the single-run guard below, not semantic dedupe.
             val commandSequence = (plan as? CognitivePlan.LocalActions)?.actions.orEmpty()
             if (commandSequence.size > 1) {
-                val sensitiveIndex = commandSequence.indexOfFirst { intent ->
-                    intent is AssistantIntent.CallContactConfirm ||
-                        intent is AssistantIntent.SendSmsConfirm ||
-                        intent is AssistantIntent.WhatsAppVideoCallConfirm ||
-                        intent is AssistantIntent.WhatsAppMessageConfirm
-                }
-                if (sensitiveIndex >= 0 && sensitiveIndex != commandSequence.lastIndex) {
+                if (!DeviceActionPolicy.allowsChain(commandSequence)) {
                     val reply = "This sequence places a sensitive action before its last step. I stopped without running it. Send that action separately."
                     chatRepository.saveMessage(convId, "assistant", reply, "Device Automation")
                     _uiState.value = _uiState.value.copy(statusBanner = reply)
                     if (speakReply) voiceOutput.speak(reply)
+                    else voiceRecognizer.markProcessingComplete()
+                    return@launch
+                }
+                if (sequenceRunning) {
+                    val reply = "A command sequence is already running. Stop it before starting another."
+                    chatRepository.saveMessage(convId, "assistant", reply, "Device Automation")
+                    _uiState.value = _uiState.value.copy(statusBanner = reply)
+                    if (speakReply) voiceOutput.speak(reply)
+                    else voiceRecognizer.markProcessingComplete()
                     return@launch
                 }
 
+                sequenceRunning = true
+                sequenceCancelled = false
                 val completed = mutableListOf<String>()
-                for ((index, action) in commandSequence.withIndex()) {
-                    _uiState.value = _uiState.value.copy(
-                        statusBanner = "Step ${index + 1} of ${commandSequence.size}: working…"
-                    )
-                    if (action is AssistantIntent.SaveNote) {
-                        productivityRepository.saveNote("Voice Note", action.content)
-                        completed += "saved note"
-                        continue
-                    }
-                    if (action is AssistantIntent.OpenOcrScanner || action is AssistantIntent.OpenQrScanner) {
-                        val scanner = if (action is AssistantIntent.OpenQrScanner) "qr" else "ocr"
-                        _uiState.value = _uiState.value.copy(navigationTrigger = scanner)
-                        completed += "opened $scanner scanner"
-                        break
-                    }
-
-                    val outcome = automationManager.execute(action)
-                    if (outcome.pendingConfirmation != null) {
-                        val reply = "Step ${index + 1} needs your confirmation. Review the details to continue."
-                        chatRepository.saveMessage(convId, "assistant", reply, "Device Automation")
+                try {
+                    for ((index, action) in commandSequence.withIndex()) {
+                        if (sequenceCancelled) {
+                            val pendingCount = commandSequence.size - index
+                            val reply = buildString {
+                                append("Stopped by user.")
+                                if (completed.isNotEmpty()) append(" Done: ${completed.joinToString("; ")}.")
+                                append(" Not run: $pendingCount step(s).")
+                            }
+                            chatRepository.saveMessage(convId, "assistant", reply, "Device Automation")
+                            _uiState.value = _uiState.value.copy(statusBanner = "Stopped by user")
+                            if (speakReply) voiceOutput.speak(reply)
+                            return@launch
+                        }
                         _uiState.value = _uiState.value.copy(
-                            statusBanner = reply,
-                            pendingSensitiveAction = outcome.pendingConfirmation
+                            statusBanner = "Step ${index + 1} of ${commandSequence.size}: working…"
                         )
-                        if (speakReply) voiceOutput.speak(reply)
-                        return@launch
+                        if (action is AssistantIntent.SaveNote) {
+                            productivityRepository.saveNote("Voice Note", action.content)
+                            completed += "saved note"
+                            continue
+                        }
+                        if (action is AssistantIntent.OpenOcrScanner || action is AssistantIntent.OpenQrScanner) {
+                            val scanner = if (action is AssistantIntent.OpenQrScanner) "qr" else "ocr"
+                            _uiState.value = _uiState.value.copy(navigationTrigger = scanner)
+                            // The sequence ends here because the scanner takes over the UI.
+                            // Never report the whole sequence as completed.
+                            val notRun = commandSequence.size - index - 1
+                            val reply = buildString {
+                                append("Opened the $scanner scanner.")
+                                if (completed.isNotEmpty()) append(" Done: ${completed.joinToString("; ")}.")
+                                append(
+                                    if (notRun > 0) " $notRun step(s) after it were not run."
+                                    else " No steps remain."
+                                )
+                            }
+                            chatRepository.saveMessage(convId, "assistant", reply, "Device Automation")
+                            _uiState.value = _uiState.value.copy(statusBanner = "Scanner opened")
+                            if (speakReply) voiceOutput.speak(reply)
+                            return@launch
+                        }
+
+                        val outcome = automationManager.execute(action)
+                        if (outcome.pendingConfirmation != null) {
+                            val pendingCount = commandSequence.size - index - 1
+                            val reply = buildString {
+                                append("Step ${index + 1} needs your confirmation. Review the details to continue.")
+                                if (completed.isNotEmpty()) append(" Done: ${completed.joinToString("; ")}.")
+                                if (pendingCount > 0) append(" $pendingCount step(s) after it are paused.")
+                            }
+                            chatRepository.saveMessage(convId, "assistant", reply, "Device Automation")
+                            _uiState.value = _uiState.value.copy(
+                                statusBanner = reply,
+                                pendingSensitiveAction = outcome.pendingConfirmation
+                            )
+                            if (speakReply) voiceOutput.speak(reply)
+                            return@launch
+                        }
+                        if (!outcome.success) {
+                            val pendingCount = commandSequence.size - index - 1
+                            val reply = buildString {
+                                append("Stopped at step ${index + 1}: ${outcome.message}")
+                                if (completed.isNotEmpty()) append(" Done: ${completed.joinToString("; ")}.")
+                                if (pendingCount > 0) append(" $pendingCount step(s) not run.")
+                            }
+                            chatRepository.saveMessage(convId, "assistant", reply, "Device Automation")
+                            _uiState.value = _uiState.value.copy(statusBanner = reply)
+                            if (speakReply) voiceOutput.speak(reply)
+                            return@launch
+                        }
+                        completed += outcome.message
                     }
-                    if (!outcome.success) {
-                        val reply = "Stopped at step ${index + 1}: ${outcome.message}"
-                        chatRepository.saveMessage(convId, "assistant", reply, "Device Automation")
-                        _uiState.value = _uiState.value.copy(statusBanner = reply)
-                        if (speakReply) voiceOutput.speak(reply)
-                        return@launch
-                    }
-                    completed += outcome.message
+                    val reply = "Completed ${completed.size} steps: ${completed.joinToString("; ")}"
+                    chatRepository.saveMessage(convId, "assistant", reply, "Device Automation")
+                    _uiState.value = _uiState.value.copy(statusBanner = "Task complete")
+                    if (speakReply) voiceOutput.speak(reply)
+                    return@launch
+                } finally {
+                    sequenceRunning = false
+                    sequenceCancelled = false
                 }
-                val reply = "Completed ${completed.size} steps: ${completed.joinToString("; ")}"
-                chatRepository.saveMessage(convId, "assistant", reply, "Device Automation")
-                _uiState.value = _uiState.value.copy(statusBanner = "Task complete")
-                if (speakReply) voiceOutput.speak(reply)
-                return@launch
             }
 
             // 1. Check allowlisted local device actions first (never triggers arbitrary LLM execution)
@@ -276,10 +444,12 @@ class ChatViewModel(
                 }
                 if (intent == AssistantIntent.OpenOcrScanner) {
                     _uiState.value = _uiState.value.copy(navigationTrigger = "ocr")
+                    voiceRecognizer.markProcessingComplete()
                     return@launch
                 }
                 if (intent == AssistantIntent.OpenQrScanner) {
                     _uiState.value = _uiState.value.copy(navigationTrigger = "qr")
+                    voiceRecognizer.markProcessingComplete()
                     return@launch
                 }
 
@@ -299,9 +469,34 @@ class ChatViewModel(
             }
 
             if (plan is CognitivePlan.OfflineReply) {
-                chatRepository.saveMessage(convId, "assistant", plan.message, "Offline Brain")
+                val knowledgeItems = runCatching {
+                    val savedNotes = productivityRepository.observeNotes().first()
+                    val memoryFacts = productivityRepository.observeMemoryFacts().first()
+                    savedNotes.map { note ->
+                        LocalKnowledgeItem("note-${note.id}", note.title, note.content, "Saved note", note.updatedAt)
+                    } + memoryFacts.filter { it.enabled }.map { fact ->
+                        LocalKnowledgeItem("memory-${fact.id}", fact.factKey, fact.factValue, "User memory", fact.updatedAt)
+                    }
+                }.getOrDefault(emptyList())
+                val enrichedReply = cognitiveOrchestrator.enrichOfflineReply(
+                    baseMessage = plan.message,
+                    userText = text,
+                    languageCode = settings.language.code,
+                    knowledgeItems = knowledgeItems,
+                    nowMillis = System.currentTimeMillis()
+                )
+                val contextTurns = cognitiveOrchestrator.conversationEngine.contextTurns()
+                val personaReply = com.jarvisai.assistant.domain.cognitive.PersonaEngine.shapeOfflineReply(
+                    reply = enrichedReply,
+                    emotion = com.jarvisai.assistant.domain.cognitive.EmotionEngine
+                        .assessWithContext(text, contextTurns),
+                    languageCode = settings.language.code,
+                    variantSeed = contextTurns.size
+                )
+                cognitiveOrchestrator.observeAssistantReply(personaReply)
+                chatRepository.saveMessage(convId, "assistant", personaReply, "Offline Brain")
                 _uiState.value = _uiState.value.copy(statusBanner = "Offline mode")
-                if (speakReply) voiceOutput.speak(plan.message)
+                if (speakReply) voiceOutput.speak(personaReply)
                 return@launch
             }
 
@@ -357,23 +552,77 @@ class ChatViewModel(
                                 finalReply,
                                 settings.activeProvider.displayName
                             )
+                            cognitiveOrchestrator.observeAssistantReply(finalReply)
                             _uiState.value = _uiState.value.copy(
                                 isGenerating = false,
                                 streamingBuffer = "",
                                 statusBanner = "Ready"
                             )
-                            if (speakReply) voiceOutput.speak(finalReply)
+                            if (speakReply) {
+                                // Keeps the PROCESSING voice turn until TTS claims SPEAKING and
+                                // finishes, so wake-word monitoring cannot grab the microphone.
+                                voiceOutput.speak(finalReply)
+                            } else {
+                                voiceRecognizer.markProcessingComplete()
+                            }
                         }
                         is StreamChunk.Failure -> {
-                            _uiState.value = _uiState.value.copy(
-                                isGenerating = false,
-                                streamingBuffer = "",
-                                errorBanner = chunk.message,
-                                statusBanner = "Error"
-                            )
+                            val termuxUnavailable = settings.activeProvider == AiProviderType.TERMUX_LOCAL &&
+                                com.jarvisai.assistant.domain.termux.TermuxModelFailure.fromMessage(chunk.message)
+                                    .let { it == com.jarvisai.assistant.domain.termux.TermuxModelFailure.UNAVAILABLE || it == com.jarvisai.assistant.domain.termux.TermuxModelFailure.TIMEOUT || it == com.jarvisai.assistant.domain.termux.TermuxModelFailure.SERVER_ERROR }
+                            if (termuxUnavailable) {
+                                val knowledgeItems = runCatching {
+                                    val savedNotes = productivityRepository.observeNotes().first()
+                                    val memoryFacts = productivityRepository.observeMemoryFacts().first()
+                                    savedNotes.map { note ->
+                                        LocalKnowledgeItem("note-${note.id}", note.title, note.content, "Saved note", note.updatedAt)
+                                    } + memoryFacts.filter { it.enabled }.map { fact ->
+                                        LocalKnowledgeItem("memory-${fact.id}", fact.factKey, fact.factValue, "User memory", fact.updatedAt)
+                                    }
+                                }.getOrDefault(emptyList())
+                                val fallback = cognitiveOrchestrator.enrichOfflineReply(
+                                    baseMessage = "Local Termux server is unavailable. Using local intelligence instead.",
+                                    userText = text,
+                                    languageCode = settings.language.code,
+                                    knowledgeItems = knowledgeItems,
+                                    nowMillis = System.currentTimeMillis()
+                                )
+                                cognitiveOrchestrator.observeAssistantReply(fallback)
+                                chatRepository.saveMessage(convId, "assistant", fallback, "Local Brain (Termux fallback)")
+                                _uiState.value = _uiState.value.copy(
+                                    isGenerating = false,
+                                    streamingBuffer = "",
+                                    errorBanner = null,
+                                    statusBanner = "Termux unavailable · local fallback"
+                                )
+                                if (speakReply) voiceOutput.speak(fallback) else voiceRecognizer.markProcessingComplete()
+                            } else {
+                                _uiState.value = _uiState.value.copy(
+                                    isGenerating = false,
+                                    streamingBuffer = "",
+                                    errorBanner = chunk.message,
+                                    statusBanner = "Error"
+                                )
+                                voiceRecognizer.markProcessingComplete()
+                            }
                         }
                     }
                 }
+            }
+            } catch (err: kotlinx.coroutines.CancellationException) {
+                // Coroutine cancellation must propagate, never be swallowed as an error.
+                throw err
+            } catch (err: Exception) {
+                _uiState.value = _uiState.value.copy(
+                    isGenerating = false,
+                    streamingBuffer = "",
+                    errorBanner = err.message ?: "Request failed",
+                    statusBanner = "Error"
+                )
+                voiceRecognizer.markProcessingComplete()
+            } finally {
+                // Released on success, error, cancellation and every early return.
+                sendInFlight = false
             }
         }
     }
@@ -385,23 +634,36 @@ class ChatViewModel(
                 statusBanner = "Listening (${lang.displayName})...",
                 errorBanner = null
             )
+            // A user-initiated mic tap interrupts current speech (barge-in) before listening.
+            voiceOutput.interruptByUser()
             voiceRecognizer.startListening(
                 language = lang,
                 onFinalResult = { transcript ->
                     _uiState.value = _uiState.value.copy(statusBanner = "Heard: $transcript")
                     if (autoSendAndSpeak) {
                         sendUserMessage(transcript, speakReply = true)
+                    } else {
+                        voiceRecognizer.markProcessingComplete()
                     }
                 },
                 onError = { msg ->
                     _uiState.value = _uiState.value.copy(statusBanner = msg, errorBanner = msg)
-                }
+                },
+                owner = MicOwner.CHAT
             )
         }
     }
 
-    fun stopVoiceCapture() = voiceRecognizer.stopListening()
-    fun stopSpeaking() = voiceOutput.stop()
+    fun stopVoiceCapture() = voiceRecognizer.stopListening(MicOwner.CHAT)
+    fun stopSpeaking() = voiceOutput.interruptByUser()
+
+    /** Stops the running multi-command sequence after the current step. */
+    fun stopSequence() {
+        // Idle call must not interrupt unrelated speech output.
+        if (!sequenceRunning) return
+        sequenceCancelled = true
+        voiceOutput.interruptByUser()
+    }
 
     fun confirmSensitiveAction() {
         val pending = _uiState.value.pendingSensitiveAction ?: return
@@ -474,6 +736,100 @@ class ChatViewModel(
 
     fun clearError() {
         _uiState.value = _uiState.value.copy(errorBanner = null)
+        voiceRecognizer.clearError()
+    }
+
+    /** Releases foreground microphone/speech when the app leaves the foreground. */
+    fun handleAppBackground() {
+        voiceRecognizer.stopListening(MicOwner.CHAT)
+        voiceRecognizer.stopListening(MicOwner.VISION)
+        voiceOutput.interruptByUser()
+    }
+
+    /**
+     * Feeds one turn to the clarification engine. Returns true when the turn was
+     * consumed by clarification (question or draft), false to continue normally.
+     */
+    private suspend fun handleClarificationTurn(
+        text: String,
+        convId: Long,
+        speakReply: Boolean,
+        settings: JarvisSettings
+    ): Boolean {
+        val hasPending = clarificationEngine.current() != null
+        if (!hasPending) {
+            // Never start a second clarification while a confirmation is waiting.
+            if (_uiState.value.pendingSensitiveAction != null) return false
+            val kind = com.jarvisai.assistant.domain.cognitive.ClarificationEngine
+                .detectIncompleteCommand(text) ?: return false
+            // Complete commands are handled by the real parser, not clarification.
+            if (com.jarvisai.assistant.domain.IntentParser.parse(text) != com.jarvisai.assistant.domain.AssistantIntent.None) {
+                return false
+            }
+            respondToClarification(
+                clarificationEngine.start(kind, settings.language.code),
+                convId,
+                speakReply
+            )
+            return true
+        }
+        // A brand-new real command abandons the pending question instead of
+        // being mistaken for a recipient or message body.
+        if (com.jarvisai.assistant.domain.IntentParser.parse(text) != com.jarvisai.assistant.domain.AssistantIntent.None) {
+            clarificationEngine.cancel()
+            return false
+        }
+        respondToClarification(clarificationEngine.onAnswer(text), convId, speakReply)
+        return true
+    }
+
+    private suspend fun respondToClarification(
+        result: com.jarvisai.assistant.domain.cognitive.ClarificationResult,
+        convId: Long,
+        speakReply: Boolean
+    ) {
+        val message: String
+        var pendingAction: PendingSensitiveAction? = null
+        when (result) {
+            is com.jarvisai.assistant.domain.cognitive.ClarificationResult.NeedsSlot ->
+                message = result.question
+            is com.jarvisai.assistant.domain.cognitive.ClarificationResult.ReadyForConfirmation -> {
+                message = result.summary
+                pendingAction = when (result.pending.kind) {
+                    com.jarvisai.assistant.domain.cognitive.PendingCommandKind.CALL ->
+                        result.pending.recipient?.let { PendingSensitiveAction.Call(it) }
+                    com.jarvisai.assistant.domain.cognitive.PendingCommandKind.SMS ->
+                        result.pending.recipient?.let { recipient ->
+                            PendingSensitiveAction.Sms(recipient, result.pending.body.orEmpty())
+                        }
+                    com.jarvisai.assistant.domain.cognitive.PendingCommandKind.WHATSAPP_MESSAGE ->
+                        result.pending.recipient?.let { recipient ->
+                            PendingSensitiveAction.WhatsAppMessage(recipient, result.pending.body.orEmpty())
+                        }
+                    com.jarvisai.assistant.domain.cognitive.PendingCommandKind.OPEN_APP -> null
+                }
+                // Hand off to the confirmation dialog; the engine must not keep
+                // the completed command as if it were still waiting for an answer.
+                clarificationEngine.reset()
+            }
+            is com.jarvisai.assistant.domain.cognitive.ClarificationResult.Cancelled -> message = result.message
+            is com.jarvisai.assistant.domain.cognitive.ClarificationResult.Expired -> message = result.message
+            is com.jarvisai.assistant.domain.cognitive.ClarificationResult.Rejected -> message = result.reason
+        }
+        chatRepository.saveMessage(convId, "assistant", message, "Clarification")
+        if (pendingAction != null) {
+            _uiState.value = _uiState.value.copy(pendingSensitiveAction = pendingAction)
+        }
+        if (speakReply) {
+            voiceOutput.speak(message)
+        } else {
+            voiceRecognizer.markProcessingComplete()
+        }
+    }
+
+    override fun onCleared() {
+        handleAppBackground()
+        super.onCleared()
     }
 }
 
@@ -502,6 +858,7 @@ class SettingsViewModel(
 
     val voiceStatus: StateFlow<VoiceStatusSnapshot> = voiceOutput.voiceStatus
     val availableVoices: StateFlow<List<TtsVoiceOption>> = voiceOutput.availableVoices
+    val voiceSession: StateFlow<VoiceSessionSnapshot> = voiceOutput.session
 
     init {
         viewModelScope.launch {
@@ -532,6 +889,9 @@ class SettingsViewModel(
     private val _remoteModels = MutableStateFlow<List<String>>(emptyList())
     val remoteModels: StateFlow<List<String>> = _remoteModels.asStateFlow()
 
+    val termuxModels: StateFlow<List<String>> = settingsStore.termuxModelsFlow
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
     private val _remoteVoices = MutableStateFlow<List<ElevenLabsRemoteVoice>>(emptyList())
     val remoteVoices: StateFlow<List<ElevenLabsRemoteVoice>> = _remoteVoices.asStateFlow()
 
@@ -554,7 +914,15 @@ class SettingsViewModel(
     }
 
     fun updateProviderEndpoint(provider: AiProviderType, endpoint: String) {
-        viewModelScope.launch { settingsStore.setProviderEndpoint(provider, endpoint) }
+        val trimmed = endpoint.trim()
+        if (trimmed.isNotEmpty()) {
+            val error = EndpointSecurity.validateEndpoint(trimmed)
+            if (error != null) {
+                _feedbackMessage.value = error
+                return
+            }
+        }
+        viewModelScope.launch { settingsStore.setProviderEndpoint(provider, trimmed) }
     }
 
     fun saveProviderApiKey(provider: AiProviderType, key: String) {
@@ -574,22 +942,111 @@ class SettingsViewModel(
     fun discoverModelsFor(provider: AiProviderType) {
         viewModelScope.launch {
             val key = secretStore.readSecret(SecretStore.providerSlot(provider.id)).orEmpty()
-            if (key.isBlank()) {
+            if (key.isBlank() && provider != AiProviderType.TERMUX_LOCAL) {
                 _feedbackMessage.value = "Enter a ${provider.displayName} API key first to fetch live models."
                 return@launch
             }
             val model = settingsStore.providerModelFlow(provider).first()
             val endpoint = settingsStore.providerEndpointFlow(provider).first()
-            val cfg = ProviderRuntimeConfig(provider, model, endpoint, true)
+            val cfg = ProviderRuntimeConfig(provider, model, endpoint, key.isNotBlank())
             llmChatClient.fetchAvailableModels(cfg, key).fold(
                 onSuccess = {
                     _remoteModels.value = it
+                    if (provider == AiProviderType.TERMUX_LOCAL) {
+                        viewModelScope.launch { settingsStore.setTermuxModels(it) }
+                    }
                     _feedbackMessage.value = "Loaded ${it.size} models from ${provider.displayName}."
                 },
                 onFailure = {
                     _feedbackMessage.value = "Model fetch failed: ${it.message}"
                 }
             )
+        }
+    }
+
+    // Bounded auto-reconnect bookkeeping for the Termux gateway. The pure
+    // TermuxConnectionClassifier decides delays and when to stop.
+    private var termuxReconnectJob: Job? = null
+    private var termuxReconnectAttempt = 0
+    private var termuxCheckInFlight = false
+
+    fun testConnectionFor(provider: AiProviderType) {
+        // A manual check always wins over a pending automatic retry.
+        termuxReconnectJob?.cancel()
+        termuxReconnectAttempt = 0
+        runConnectionCheck(provider, automatic = false)
+    }
+
+    private fun runConnectionCheck(provider: AiProviderType, automatic: Boolean) {
+        if (termuxCheckInFlight) return // single flight: never duplicate requests
+        termuxCheckInFlight = true
+        viewModelScope.launch {
+            try {
+                val key = secretStore.readSecret(SecretStore.providerSlot(provider.id)).orEmpty()
+                val model = settingsStore.providerModelFlow(provider).first()
+                val endpoint = settingsStore.providerEndpointFlow(provider).first()
+                val cfg = ProviderRuntimeConfig(provider, model, endpoint, key.isNotBlank())
+                if (provider == AiProviderType.TERMUX_LOCAL) {
+                    TermuxConnectionBus.update(
+                        TermuxConnectionBus.state.value
+                            .checking(cfg.effectiveBaseUrl, System.currentTimeMillis())
+                    )
+                }
+                // Real measured round-trip of the /models check (monotonic clock).
+                val startedAt = android.os.SystemClock.elapsedRealtime()
+                llmChatClient.fetchAvailableModels(cfg, key).fold(
+                    onSuccess = { models ->
+                        if (provider == AiProviderType.TERMUX_LOCAL) {
+                            settingsStore.setTermuxModels(models)
+                            termuxReconnectAttempt = 0
+                            TermuxConnectionBus.update(
+                                TermuxConnectionBus.state.value.connected(
+                                    discovered = models,
+                                    authenticated = key.isNotBlank(),
+                                    activeModel = com.jarvisai.assistant.domain.termux.TermuxModelRouter
+                                        .select(com.jarvisai.assistant.domain.termux.TermuxTask.GENERAL, models)
+                                        .orEmpty()
+                                        .ifBlank { model },
+                                    now = System.currentTimeMillis(),
+                                    latencyMs = android.os.SystemClock.elapsedRealtime() - startedAt
+                                )
+                            )
+                        }
+                        if (!automatic) {
+                            _feedbackMessage.value =
+                                "Connection successful: ${models.size} model(s) available from ${provider.displayName}."
+                        }
+                    },
+                    onFailure = { error ->
+                        val message = error.message ?: "Unknown connection error"
+                        if (provider == AiProviderType.TERMUX_LOCAL) {
+                            TermuxConnectionBus.update(
+                                TermuxConnectionBus.state.value.failed(message, System.currentTimeMillis())
+                            )
+                            scheduleTermuxReconnect(provider)
+                        }
+                        if (!automatic) {
+                            _feedbackMessage.value = "Connection failed: $message"
+                        }
+                    }
+                )
+            } finally {
+                termuxCheckInFlight = false
+            }
+        }
+    }
+
+    /** At most one pending retry, exponential backoff, hard attempt cap. */
+    private fun scheduleTermuxReconnect(provider: AiProviderType) {
+        val status = TermuxConnectionBus.state.value.status
+        if (!com.jarvisai.assistant.domain.termux.TermuxConnectionClassifier.shouldReconnect(status)) return
+        val delayMs = com.jarvisai.assistant.domain.termux.TermuxConnectionClassifier
+            .nextReconnectDelay(termuxReconnectAttempt) ?: return
+        termuxReconnectAttempt += 1
+        termuxReconnectJob?.cancel()
+        termuxReconnectJob = viewModelScope.launch {
+            delay(delayMs)
+            runConnectionCheck(provider, automatic = true)
         }
     }
 
@@ -701,6 +1158,14 @@ class SettingsViewModel(
             settingsStore.setOnlineTtsEndpoint(endpoint)
             voiceOutput.refreshVoiceStatus()
         }
+    }
+
+    fun setInitiativeLevel(level: String) {
+        viewModelScope.launch { settingsStore.setInitiativeLevel(level) }
+    }
+
+    fun setAvatarMode(mode: AssistantAvatarMode) {
+        viewModelScope.launch { settingsStore.setAvatarMode(mode) }
     }
 
     fun setLowPowerMode(enabled: Boolean) {
@@ -908,6 +1373,9 @@ class AutomationViewModel(
 ) : ViewModel() {
 
     val flashlightOn: StateFlow<Boolean> = automationManager.flashlightOn
+
+    /** Verified execution audit trail (success, message, time, confirmation flag). */
+    val auditLog = automationManager.auditLog
 
     private val _lastOutcome = MutableStateFlow<AutomationOutcome?>(null)
     val lastOutcome: StateFlow<AutomationOutcome?> = _lastOutcome.asStateFlow()
