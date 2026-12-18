@@ -50,14 +50,22 @@ Implementation report: `docs/PHASE_3_IMPLEMENTATION_REPORT.md`; plan: `docs/PHAS
 Implemented in commits `d13a7ad`, `359e068`, `e3f7c66` (plus documentation commit). Verified in CI run
 `50028020738`: JVM unit tests (108 tests, 28 files, 0 failed), Android Lint, Debug APK build.
 
-## Phase 4 — Camera Vision and voice (remaining sub-capabilities)
+## Phase 4 — Advanced Voice, Real-Time Vision & Smart Interaction (DONE — with explicit deferred items)
 
-- Object recognition: on-device ML Kit object detection (evaluate model size/license first) or optional AI vision provider when online; honest limitation until then.
-- Scene understanding: model-based scene description when available.
-- Hand gesture recognition: evaluate MediaPipe hands (license/size constraints) or document omission.
-- Real VAD: evaluate optional VAD model; keep honest offline status.
-- Interruptible speech: add utterance interruption API only if platform support exists; otherwise document limitation.
-- Bengali offline STT: evaluate bundled offline STT (quality, license, APK size) in a later phase.
+- Object recognition (DONE): bundled on-device ML Kit object detection/tracking (`object-detection:17.0.2`) on a single CameraX analyzer with faces and optional OCR; unknown/uncertain handling, frame freshness, throttling and proxy cleanup.
+- Scene understanding (DONE): pure `SceneUnderstandingEngine` routes English/Bangla/Hindi questions ("What can you see?", "Read this.", "Is anyone visible?"), distinguishes observed/uncertain/unclassified, rejects stale frames/OCR, never invents identity/emotions.
+- Voice lifecycle hardening (DONE): shared `VoiceSessionCoordinator` enforces a single microphone owner (`CHAT`/`VISION`/`WAKE_WORD`), session tokens, speaking/listening mutual exclusion, user interruption, error recovery, and foreground/background cleanup. Utterance interruption and barge-in implemented.
+- Wake-word hardening (DONE): pure `WakeWordPolicy` maps phases/orb/battery-aware cycles/wake-lock gating and gates startup on permission + a real recognition engine; `VoiceWakeWordService` handles permission loss by demoting instead of claiming microphone FGS, satisfies Android's foreground-start contract on pause/stop paths, and makes no unrestricted background-listening claim.
+- Offline speech honesty (DONE): `OfflineSpeechCapability` reports measured offline TTS and explicitly states offline STT (including Bangla/Hindi) is not guaranteed; no fabricated offline recognition.
+- Orb sync (DONE): `OrbVisualState` adds `WAKE_WORD` and `REASONING`; real chat/voice/wake/vision states drive `OrbStateBus`; wake and floating-orb service updates cannot override foreground states, and service-owned errors recover without clearing foreground errors; low-power behavior preserved.
+- Device-action safety (DONE): pure `DeviceActionPolicy` classifies allowlisted intents (direct / confirmation / UI-only / unsupported), blocks command chains that place a sensitive action before the last step, and uses `ACTION_CALL` only with `CALL_PHONE` (dialer otherwise); confirmed call/SMS execution reports failures honestly.
+- Hand gesture recognition (DEFERRED, documented): not implemented; no MediaPipe hand model bundled. Stated as a limitation.
+- Real VAD (DEFERRED, documented): not implemented; existing RMS meter is display-only.
+- Bengali/offline STT model (DEFERRED, documented): no offline STT runtime or model bundled; future evaluation of size/license/runtime/memory/battery required.
+
+Implementation report: `docs/PHASE_4_IMPLEMENTATION_REPORT.md`; test report: `docs/PHASE_4_TEST_REPORT.md`;
+architecture: `docs/VOICE_SYSTEM_ARCHITECTURE.md`, `docs/REALTIME_VISION_ARCHITECTURE.md`.
+Commits and CI verification are recorded in the implementation report.
 
 ## Phase 5 — Multi-agent and automation
 

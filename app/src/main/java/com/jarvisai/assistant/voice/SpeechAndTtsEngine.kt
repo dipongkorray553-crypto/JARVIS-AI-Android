@@ -1,7 +1,9 @@
 package com.jarvisai.assistant.voice
 
+import android.Manifest
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.media.MediaPlayer
 import android.os.Bundle
 import android.speech.RecognitionListener
@@ -9,6 +11,7 @@ import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
+import androidx.core.content.ContextCompat
 import com.jarvisai.assistant.data.preferences.AppSettingsStore
 import com.jarvisai.assistant.data.preferences.AssistantLanguage
 import com.jarvisai.assistant.data.preferences.JarvisSettings
@@ -28,7 +31,10 @@ import kotlinx.coroutines.launch
 import java.io.File
 import java.util.Locale
 
-class VoiceRecognizerManager(private val context: Context) {
+class VoiceRecognizerManager(
+    private val context: Context,
+    private val sessionCoordinator: VoiceSessionCoordinator = VoiceSessionCoordinator()
+) {
 
     private var speechRecognizer: SpeechRecognizer? = null
     private val _isListening = MutableStateFlow(false)
@@ -40,32 +46,68 @@ class VoiceRecognizerManager(private val context: Context) {
     private val _partialTranscript = MutableStateFlow("")
     val partialTranscript: StateFlow<String> = _partialTranscript.asStateFlow()
 
-    fun isAvailable(): Boolean = SpeechRecognizer.isRecognitionAvailable(context)
+    /** Shared lifecycle state for listening/processing/speaking/interruption. */
+    val session: StateFlow<VoiceSessionSnapshot> = sessionCoordinator.state
+
+    fun isAvailable(): Boolean = runCatching { SpeechRecognizer.isRecognitionAvailable(context) }.getOrDefault(false)
+
+    fun hasMicrophonePermission(): Boolean =
+        ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
 
     fun startListening(
         language: AssistantLanguage,
         onFinalResult: (String) -> Unit,
-        onError: (String) -> Unit
+        onError: (String) -> Unit,
+        owner: MicOwner = MicOwner.CHAT
     ) {
+        if (!hasMicrophonePermission()) {
+            _isListening.value = false
+            _rmsLevel.value = 0f
+            onError("Microphone permission is required.")
+            return
+        }
         if (!isAvailable()) {
+            _isListening.value = false
+            _rmsLevel.value = 0f
             onError("No speech recognition service is installed on this device.")
             return
         }
 
-        stopListening()
-        _partialTranscript.value = ""
+        val request = sessionCoordinator.requestListening(owner)
+        if (request is MicRequestResult.Denied) {
+            _isListening.value = false
+            _rmsLevel.value = 0f
+            onError(request.reason)
+            return
+        }
+        val sessionId = (request as MicRequestResult.Granted).sessionId
 
-        val recognizer = SpeechRecognizer.createSpeechRecognizer(context.applicationContext)
+        // Replace any previous recognizer instance owned by this manager, but keep the new token.
+        releaseRecognizer(stopFirst = true)
+        _partialTranscript.value = ""
+        _rmsLevel.value = 0f
+        _isListening.value = false
+
+        val recognizer = try {
+            SpeechRecognizer.createSpeechRecognizer(context.applicationContext)
+        } catch (err: Exception) {
+            val message = "Speech recognition could not be created: ${err.message ?: "unavailable"}"
+            sessionCoordinator.fail(sessionId, message)
+            onError(message)
+            return
+        }
         speechRecognizer = recognizer
 
         recognizer.setRecognitionListener(object : RecognitionListener {
             override fun onReadyForSpeech(params: Bundle?) {
+                if (!sessionCoordinator.isListeningSession(sessionId)) return
                 _isListening.value = true
             }
 
             override fun onBeginningOfSpeech() = Unit
 
             override fun onRmsChanged(rmsdB: Float) {
+                if (!sessionCoordinator.isListeningSession(sessionId)) return
                 // Normalize dB (-2..12) to 0..1 range for the holographic waveform.
                 _rmsLevel.value = ((rmsdB + 2f) / 14f).coerceIn(0f, 1f)
             }
@@ -73,37 +115,42 @@ class VoiceRecognizerManager(private val context: Context) {
             override fun onBufferReceived(buffer: ByteArray?) = Unit
 
             override fun onEndOfSpeech() {
+                if (!sessionCoordinator.isListeningSession(sessionId)) return
                 _isListening.value = false
                 _rmsLevel.value = 0f
             }
 
             override fun onError(error: Int) {
+                // Ignore callbacks from a cancelled or superseded session.
+                if (!sessionCoordinator.isListeningSession(sessionId)) return
                 _isListening.value = false
                 _rmsLevel.value = 0f
-                val message = when (error) {
-                    SpeechRecognizer.ERROR_AUDIO -> "Audio recording error."
-                    SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "Microphone permission is required."
-                    SpeechRecognizer.ERROR_NETWORK -> "Network error during speech recognition."
-                    SpeechRecognizer.ERROR_NO_MATCH -> "Didn't catch that. Please try speaking again."
-                    SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "No speech detected."
-                    else -> "Speech recognition error ($error)."
-                }
+                val message = errorMessage(error)
+                sessionCoordinator.fail(sessionId, message)
+                releaseRecognizer(stopFirst = false)
                 onError(message)
             }
 
             override fun onResults(results: Bundle?) {
+                if (!sessionCoordinator.isListeningSession(sessionId)) return
                 _isListening.value = false
                 _rmsLevel.value = 0f
                 val text = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()
                 if (!text.isNullOrBlank()) {
                     _partialTranscript.value = text
+                    sessionCoordinator.completeRecognition(sessionId)
+                    releaseRecognizer(stopFirst = false)
                     onFinalResult(text)
                 } else {
-                    onError("No speech recognized.")
+                    val message = "No speech recognized."
+                    sessionCoordinator.fail(sessionId, message)
+                    releaseRecognizer(stopFirst = false)
+                    onError(message)
                 }
             }
 
             override fun onPartialResults(partialResults: Bundle?) {
+                if (!sessionCoordinator.isListeningSession(sessionId)) return
                 val partial = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()
                 if (!partial.isNullOrBlank()) {
                     _partialTranscript.value = partial
@@ -121,17 +168,69 @@ class VoiceRecognizerManager(private val context: Context) {
             putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
             putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
         }
-        recognizer.startListening(intent)
+        runCatching { recognizer.startListening(intent) }.onFailure { err ->
+            val message = "Speech recognition could not start: ${err.message ?: "recognizer error"}"
+            _isListening.value = false
+            _rmsLevel.value = 0f
+            sessionCoordinator.fail(sessionId, message)
+            releaseRecognizer(stopFirst = false)
+            onError(message)
+        }
     }
 
-    fun stopListening() {
-        runCatching {
-            speechRecognizer?.stopListening()
-            speechRecognizer?.destroy()
+    /**
+     * Stops a listening session. Passing [owner] only stops that owner's session so the
+     * background wake-word service can never cancel a foreground chat or vision capture.
+     * With no owner the active session is force-stopped.
+     */
+    fun stopListening(owner: MicOwner? = null) {
+        val snapshot = sessionCoordinator.current()
+        val microphoneActive = snapshot.phase == VoiceSessionPhase.LISTENING
+        val processing = snapshot.phase == VoiceSessionPhase.PROCESSING
+        if (owner != null && (!(microphoneActive || processing) || snapshot.owner != owner)) {
+            return
         }
-        speechRecognizer = null
+        sessionCoordinator.cancelSession(owner)
+        if (owner == null || microphoneActive) {
+            releaseRecognizer(stopFirst = true)
+        }
         _isListening.value = false
         _rmsLevel.value = 0f
+    }
+
+    fun markProcessingComplete() {
+        sessionCoordinator.completeProcessing()
+    }
+
+    fun clearError() {
+        sessionCoordinator.clearError()
+    }
+
+    fun setWakeWordServiceActive(active: Boolean) {
+        sessionCoordinator.setWakeWordServiceActive(active)
+    }
+
+    private fun releaseRecognizer(stopFirst: Boolean) {
+        val current = speechRecognizer
+        speechRecognizer = null
+        if (current != null) {
+            runCatching {
+                if (stopFirst) current.stopListening()
+                current.destroy()
+            }
+        }
+    }
+
+    private fun errorMessage(error: Int): String = when (error) {
+        SpeechRecognizer.ERROR_AUDIO -> "Audio recording error."
+        SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "Microphone permission is required."
+        SpeechRecognizer.ERROR_NETWORK, SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> "Network error during speech recognition."
+        SpeechRecognizer.ERROR_NO_MATCH -> "Didn't catch that. Please try speaking again."
+        SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "No speech detected."
+        SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> "Speech recognizer is busy. Try again in a moment."
+        SpeechRecognizer.ERROR_CLIENT -> "Speech recognition was interrupted."
+        SpeechRecognizer.ERROR_SERVER -> "Speech recognition service error."
+        else -> "Speech recognition error ($error)."
     }
 }
 
@@ -149,7 +248,9 @@ class VoiceOutputEngine(
     private val secretStore: SecretStore,
     private val productivityRepository: ProductivityRepository,
     private val onlineTtsClient: OnlineTtsClient,
-    private val ttsInspector: TtsVoiceInspector
+    private val ttsInspector: TtsVoiceInspector,
+    private val sessionCoordinator: VoiceSessionCoordinator = VoiceSessionCoordinator(),
+    private val neuralTtsClient: TermuxNeuralTtsClient? = null
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private var androidTts: TextToSpeech? = null
@@ -157,6 +258,12 @@ class VoiceOutputEngine(
     private var mediaPlayer: MediaPlayer? = null
     private var activeTempFile: File? = null
     private var lastSettings = JarvisSettings()
+    private var activeUtteranceId: String? = null
+    private var utteranceCounter = 0L
+
+    // Neural TTS health cache (re-checked after 30 s so a restarted server recovers).
+    private var neuralAvailableCache = false
+    private var neuralAvailableCheckedAt = 0L
 
     private val _isSpeaking = MutableStateFlow(false)
     val isSpeaking: StateFlow<Boolean> = _isSpeaking.asStateFlow()
@@ -170,15 +277,29 @@ class VoiceOutputEngine(
     private val _availableVoices = MutableStateFlow<List<TtsVoiceOption>>(emptyList())
     val availableVoices: StateFlow<List<TtsVoiceOption>> = _availableVoices.asStateFlow()
 
+    /** Shared lifecycle state for speaking, interruption and playback ownership. */
+    val session: StateFlow<VoiceSessionSnapshot> = sessionCoordinator.state
+
     init {
         androidTts = TextToSpeech(context.applicationContext) { status ->
             ttsReady = (status == TextToSpeech.SUCCESS)
             if (ttsReady) {
                 androidTts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
-                    override fun onStart(utteranceId: String?) { _isSpeaking.value = true }
-                    override fun onDone(utteranceId: String?) { _isSpeaking.value = false }
+                    override fun onStart(utteranceId: String?) {
+                        val active = activeUtteranceId
+                        if (active != null && (utteranceId == null || utteranceId == active)) {
+                            _isSpeaking.value = true
+                        }
+                    }
+
+                    override fun onDone(utteranceId: String?) {
+                        endSpeaking(utteranceId)
+                    }
+
                     @Deprecated("Deprecated in Java")
-                    override fun onError(utteranceId: String?) { _isSpeaking.value = false }
+                    override fun onError(utteranceId: String?) {
+                        endSpeaking(utteranceId)
+                    }
                 })
             } else {
                 _lastEngineNote.value = "Android TextToSpeech could not be initialized."
@@ -215,6 +336,8 @@ class VoiceOutputEngine(
         )
         val voices = ttsInspector.voiceOptions(settings.language, tts)
         _availableVoices.value = voices
+        val recognitionInstalled = runCatching { SpeechRecognizer.isRecognitionAvailable(context) }.getOrDefault(false)
+        val offline = OfflineSpeechCapability.assess(settings.language.code, capability, recognitionInstalled)
         _voiceStatus.value = VoiceStatusSnapshot(
             preference = settings.voiceEngine,
             delivery = route.delivery,
@@ -226,21 +349,34 @@ class VoiceOutputEngine(
             bengaliOfflineVoiceInstalled = bengali.offlineVoiceAvailable,
             availableVoices = voices.map { "${it.name} (${it.localeTag})${if (it.offline) " · offline" else " · network"}" },
             networkAvailable = ttsInspector.isNetworkAvailable(),
-            lastUpdatedMillis = System.currentTimeMillis()
+            lastUpdatedMillis = System.currentTimeMillis(),
+            sttOfflineGuaranteed = offline.sttOfflineGuaranteed,
+            sttSummary = offline.sttSummary,
+            ttsOfflineFallbackHint = offline.fallbackHint
         )
         _lastEngineNote.value = "${route.delivery.label} · ${route.reason}"
     }
 
     fun speak(text: String) {
-        val clean = text.trim()
-        if (clean.isEmpty()) return
+        // Speak the meaning, not the Markdown; no content is invented.
+        val clean = SpeechOutputFormatter.format(text).trim()
+        if (clean.isEmpty()) {
+            sessionCoordinator.completeProcessing()
+            return
+        }
 
         stop()
+
+        // Claim the speaking phase before the first suspension point so background wake-word
+        // monitoring cannot grab the microphone while the TTS route is still being resolved.
+        val utteranceId = beginSpeaking() ?: return
 
         scope.launch {
             val settings = settingsStore.settingsFlow.first()
             lastSettings = settings
             updateStatus(settings)
+
+            if (!sessionCoordinator.isSpeakingUtterance(utteranceId)) return@launch
 
             val tts = androidTts?.takeIf { ttsReady }
             val capability = ttsInspector.inspect(settings.language, tts)
@@ -258,28 +394,125 @@ class VoiceOutputEngine(
             _lastEngineNote.value = "${route.delivery.label} · ${route.reason}"
 
             when {
-                route.delivery == VoiceDelivery.PREMIUM -> playPremium(clean, settings, key)
+                route.delivery == VoiceDelivery.PREMIUM -> playPremium(clean, settings, key, utteranceId)
                 settings.voiceEngine == VoiceEnginePreference.ONLINE_TTS && route.delivery == VoiceDelivery.ONLINE ->
-                    playOnline(clean, settings, null)
+                    playOnline(clean, settings, null, allowOnlineRetry = true, utteranceId = utteranceId)
+                settings.localNeuralTtsEnabled &&
+                    neuralTtsClient != null &&
+                    settings.language.code.startsWith("bn", ignoreCase = true) -> {
+                    if (neuralServerAvailable(settings)) {
+                        val neuralOk = runCatching {
+                            val voice = settings.localNeuralVoice
+                            val token = if (key.isNotBlank()) key else ""
+                            val prepared = BengaliSpeechPreprocessor.prepare(clean, settings.language.code)
+                            val synthesized = neuralTtsClient!!
+                                .synthesize(settings.localNeuralServerUrl, prepared, voice, token)
+                            synthesized.fold(
+                                onSuccess = { data ->
+                                    if (sessionCoordinator.isSpeakingUtterance(utteranceId)) {
+                                        playMp3File(
+                                            neuralTtsClient!!.playbackCopy(data.file),
+                                            utteranceId
+                                        )
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                },
+                                onFailure = { err ->
+                                    _lastEngineNote.value = "Neural TTS failed (${err.message?.take(40)})"
+                                    false
+                                }
+                            )
+                        }.getOrDefault(false)
+                        if (!neuralOk) {
+                            neuralAvailableCache = false
+                            speakWithAndroidTts(clean, route.useLanguageCode, settings, capability, utteranceId)
+                        }
+                    } else {
+                        speakWithAndroidTts(clean, route.useLanguageCode, settings, capability, utteranceId)
+                    }
+                }
                 route.delivery == VoiceDelivery.NONE -> {
-                    _isSpeaking.value = false
+                    endSpeaking(utteranceId)
                     _lastEngineNote.value = route.reason
                 }
-                else -> speakWithAndroidTts(clean, route.useLanguageCode, settings, capability)
+                else -> speakWithAndroidTts(clean, route.useLanguageCode, settings, capability, utteranceId)
             }
         }
     }
 
-    private suspend fun playPremium(text: String, settings: JarvisSettings, key: String) {
+    private fun beginSpeaking(): String? {
+        val id = "jarvis_${System.currentTimeMillis()}_${++utteranceCounter}"
+        val claimed = sessionCoordinator.startSpeaking(id)
+        if (claimed == null) {
+            activeUtteranceId = null
+            _isSpeaking.value = false
+            _lastEngineNote.value = "Speech skipped · microphone or another voice session is active"
+            return null
+        }
+        activeUtteranceId = claimed
+        _isSpeaking.value = true
+        return claimed
+    }
+
+    private fun endSpeaking(utteranceId: String? = null) {
+        val current = activeUtteranceId
+        if (utteranceId != null && utteranceId != current) return
+        val target = utteranceId ?: current
+        if (target != null && current == target) {
+            activeUtteranceId = null
+            _isSpeaking.value = false
+        } else if (target == null) {
+            // Late completion callback after the utterance was already cleared.
+            sessionCoordinator.completeProcessing()
+            return
+        }
+        sessionCoordinator.stopSpeaking(target)
+        sessionCoordinator.completeProcessing()
+    }
+
+    /**
+     * Whether the local neural TTS server responded to /health recently.
+     * Cached for 30 s so a down server does not add a 3 s connect timeout to
+     * every Bengali utterance.
+     */
+    private suspend fun neuralServerAvailable(settings: JarvisSettings): Boolean {
+        val client = neuralTtsClient ?: return false
+        val now = System.currentTimeMillis()
+        if (now - neuralAvailableCheckedAt < 30_000L) return neuralAvailableCache
+        val health = client.health(settings.localNeuralServerUrl)
+        val ok = health.fold(onSuccess = { it.ok }, onFailure = { false })
+        neuralAvailableCache = ok
+        neuralAvailableCheckedAt = now
+        _lastEngineNote.value = if (ok) {
+            "Neural TTS · ${settings.localNeuralVoice}"
+        } else {
+            "Neural TTS unavailable"
+        }
+        return ok
+    }
+
+    private suspend fun playPremium(
+        text: String,
+        settings: JarvisSettings,
+        key: String,
+        utteranceId: String
+    ) {
         val profile = productivityRepository.getVoiceProfile(settings.activeVoiceProfileId)
             ?: JarvisDatabase.defaultVoiceProfiles().first()
-        _isSpeaking.value = true
-        elevenLabsClient.synthesizeToFile(key, profile, text).fold(
+        val result = elevenLabsClient.synthesizeToFile(key, profile, text)
+        if (!sessionCoordinator.isSpeakingUtterance(utteranceId)) {
+            result.getOrNull()?.delete()
+            return
+        }
+        result.fold(
             onSuccess = { file ->
                 _lastEngineNote.value = "Premium online · ElevenLabs (${profile.name})"
-                playMp3File(file)
+                playMp3File(file, utteranceId)
             },
             onFailure = { err ->
+                endSpeaking(utteranceId)
                 _lastEngineNote.value = "ElevenLabs failed (${err.message?.take(40)}); switching to local voice"
                 fallbackAfterFailure(text, settings, err.message.orEmpty())
             }
@@ -290,17 +523,22 @@ class VoiceOutputEngine(
         text: String,
         settings: JarvisSettings,
         failureReason: String?,
-        allowOnlineRetry: Boolean = true
+        allowOnlineRetry: Boolean = true,
+        utteranceId: String
     ) {
-        _isSpeaking.value = true
         val endpoint = settings.onlineTtsEndpoint.ifBlank { VoiceRouting.DEFAULT_ONLINE_ENDPOINT }
-        onlineTtsClient.synthesizeToFile(text, settings.language.code, endpoint).fold(
+        val result = onlineTtsClient.synthesizeToFile(text, settings.language.code, endpoint)
+        if (!sessionCoordinator.isSpeakingUtterance(utteranceId)) {
+            result.getOrNull()?.delete()
+            return
+        }
+        result.fold(
             onSuccess = { file ->
                 _lastEngineNote.value = "Online · cloud TTS (${settings.language.code})"
-                playMp3File(file)
+                playMp3File(file, utteranceId)
             },
             onFailure = { err ->
-                _isSpeaking.value = false
+                endSpeaking(utteranceId)
                 val message = listOfNotNull(failureReason, err.message).joinToString("; ").take(80)
                 fallbackAfterFailure(text, settings, message, allowOnlineRetry = false)
             }
@@ -317,19 +555,22 @@ class VoiceOutputEngine(
         val capability = ttsInspector.inspect(settings.language, tts)
         if (capability.languageAvailable) {
             _lastEngineNote.value = "Fallback · Android TTS (${reason.take(40)})"
-            speakWithAndroidTts(text, settings.language.code, settings, capability)
+            val id = beginSpeaking() ?: return
+            speakWithAndroidTts(text, settings.language.code, settings, capability, id)
             return
         }
         if (allowOnlineRetry && ttsInspector.isNetworkAvailable()) {
-            playOnline(text, settings, reason, allowOnlineRetry = false)
+            val id = beginSpeaking() ?: return
+            playOnline(text, settings, reason, allowOnlineRetry = false, utteranceId = id)
             return
         }
         val english = ttsInspector.inspect(AssistantLanguage.ENGLISH, tts)
         if (english.languageAvailable) {
             _lastEngineNote.value = "Fallback · English TTS (requested voice unavailable)"
-            speakWithAndroidTts(text, "en-US", settings, english)
+            val id = beginSpeaking() ?: return
+            speakWithAndroidTts(text, "en-US", settings, english, id)
         } else {
-            _isSpeaking.value = false
+            sessionCoordinator.completeProcessing()
             _lastEngineNote.value = "No voice engine available: $reason"
         }
     }
@@ -339,52 +580,69 @@ class VoiceOutputEngine(
         sampleText: String = "Systems online. I am JARVIS, ready to assist you."
     ) {
         scope.launch {
+            stop()
             val key = secretStore.readSecret(SecretStore.SLOT_ELEVENLABS).orEmpty()
             if (key.isBlank()) {
                 _lastEngineNote.value = "Add an ElevenLabs API key to preview neural voices"
-                speakWithAndroidTts(sampleText, "en-US", lastSettings, ttsInspector.inspect(AssistantLanguage.ENGLISH, androidTts?.takeIf { ttsReady }))
+                val id = beginSpeaking() ?: return@launch
+                speakWithAndroidTts(
+                    sampleText,
+                    "en-US",
+                    lastSettings,
+                    ttsInspector.inspect(AssistantLanguage.ENGLISH, androidTts?.takeIf { ttsReady }),
+                    id
+                )
                 return@launch
             }
             val profile = productivityRepository.getVoiceProfile(voiceId)
                 ?: JarvisDatabase.defaultVoiceProfiles().first()
-
-            _isSpeaking.value = true
-            elevenLabsClient.synthesizeToFile(key, profile, sampleText).fold(
+            val id = beginSpeaking() ?: return@launch
+            val result = elevenLabsClient.synthesizeToFile(key, profile, sampleText)
+            if (!sessionCoordinator.isSpeakingUtterance(id)) {
+                result.getOrNull()?.delete()
+                return@launch
+            }
+            result.fold(
                 onSuccess = { file ->
                     _lastEngineNote.value = "Previewing ${profile.name}"
-                    playMp3File(file)
+                    playMp3File(file, id)
                 },
                 onFailure = { err ->
-                    _isSpeaking.value = false
+                    endSpeaking(id)
                     _lastEngineNote.value = "Preview error: ${err.message}"
                 }
             )
         }
     }
 
-    private fun playMp3File(file: File) {
+    private fun playMp3File(file: File, utteranceId: String) {
+        if (!sessionCoordinator.isSpeakingUtterance(utteranceId)) {
+            file.delete()
+            return
+        }
         runCatching {
             activeTempFile?.delete()
             activeTempFile = file
-            mediaPlayer = MediaPlayer().apply {
-                setDataSource(file.absolutePath)
-                setOnCompletionListener {
-                    _isSpeaking.value = false
-                    it.release()
-                    mediaPlayer = null
-                    file.delete()
-                }
-                setOnErrorListener { mp, _, _ ->
-                    _isSpeaking.value = false
-                    mp.release()
-                    mediaPlayer = null
-                    true
-                }
-                prepare()
-                start()
+            val player = MediaPlayer()
+            mediaPlayer = player
+            player.setDataSource(file.absolutePath)
+            player.setOnCompletionListener { mp ->
+                endSpeaking(utteranceId)
+                if (mediaPlayer === mp) mediaPlayer = null
+                runCatching { mp.release() }
+                file.delete()
             }
+            player.setOnErrorListener { mp, _, _ ->
+                endSpeaking(utteranceId)
+                if (mediaPlayer === mp) mediaPlayer = null
+                runCatching { mp.release() }
+                file.delete()
+                true
+            }
+            player.prepare()
+            player.start()
         }.onFailure {
-            _isSpeaking.value = false
+            endSpeaking(utteranceId)
             _lastEngineNote.value = "Audio playback failed: ${it.message?.take(60)}"
         }
     }
@@ -393,18 +651,20 @@ class VoiceOutputEngine(
         text: String,
         languageCode: String,
         settings: JarvisSettings,
-        capability: TtsCapability
+        capability: TtsCapability,
+        utteranceId: String
     ) {
         val tts = androidTts
         if (!ttsReady || tts == null) {
-            _isSpeaking.value = false
+            endSpeaking(utteranceId)
             _lastEngineNote.value = "Android TTS is not installed or could not start."
             return
         }
+        if (!sessionCoordinator.isSpeakingUtterance(utteranceId)) return
         val locale = Locale.forLanguageTag(languageCode)
         val availability = runCatching { tts.isLanguageAvailable(locale) }.getOrElse { TextToSpeech.LANG_NOT_SUPPORTED }
         if (availability < TextToSpeech.LANG_AVAILABLE) {
-            _isSpeaking.value = false
+            endSpeaking(utteranceId)
             _lastEngineNote.value = "Voice data missing for $languageCode (${capability.note.take(60)})"
             return
         }
@@ -419,16 +679,26 @@ class VoiceOutputEngine(
                 baseRate = settings.speechRate,
                 basePitch = settings.speechPitch
             )
-            tts.setSpeechRate(cadence.rate)
-            tts.setPitch(cadence.pitch)
-            tts.speak(text, TextToSpeech.QUEUE_FLUSH, null, "jarvis_${System.currentTimeMillis()}")
+            // Emotion-aware delivery: only real TTS rate/pitch controls are used,
+            // and engines that ignore them simply keep their defaults.
+            val emotionTone = com.jarvisai.assistant.domain.cognitive.EmotionEngine.prosodyFor(
+                text,
+                com.jarvisai.assistant.domain.cognitive.EmotionEngine.assess(text).signal
+            )
+            tts.setSpeechRate((cadence.rate * emotionTone.rateFactor).coerceIn(0.5f, 2.0f))
+            tts.setPitch((cadence.pitch * emotionTone.pitchFactor).coerceIn(0.5f, 2.0f))
+            // Bengali-aware preparation: numbers, dates, times and currency become
+            // words; English technical terms are preserved exactly.
+            val spokenText = BengaliSpeechPreprocessor.prepare(text, settings.language.code)
+            val result = tts.speak(spokenText, TextToSpeech.QUEUE_FLUSH, null, utteranceId)
+            check(result != TextToSpeech.ERROR) { "TTS engine rejected the utterance" }
         }.onFailure { err ->
-            _isSpeaking.value = false
+            endSpeaking(utteranceId)
             _lastEngineNote.value = "TTS error: ${err.message?.take(60)}"
         }
     }
 
-    fun stop() {
+    private fun stopPlayback() {
         runCatching {
             mediaPlayer?.stop()
             mediaPlayer?.release()
@@ -437,7 +707,26 @@ class VoiceOutputEngine(
         activeTempFile?.delete()
         activeTempFile = null
         androidTts?.stop()
+    }
+
+    fun stop() {
+        stopPlayback()
+        activeUtteranceId = null
         _isSpeaking.value = false
+        sessionCoordinator.stopSpeaking()
+        // If a processing turn was waiting for speech, clear it so the microphone is not stuck.
+        sessionCoordinator.completeProcessing()
+    }
+
+    /** User-initiated mute/barge-in: stops playback and records interruption state. */
+    fun interruptByUser() {
+        val wasSpeaking = _isSpeaking.value || sessionCoordinator.current().phase == VoiceSessionPhase.SPEAKING
+        sessionCoordinator.interruptSpeakingByUser()
+        if (!wasSpeaking) sessionCoordinator.completeProcessing()
+        stopPlayback()
+        activeUtteranceId = null
+        _isSpeaking.value = false
+        if (wasSpeaking) _lastEngineNote.value = "Speech interrupted by user"
     }
 
     fun shutdown() {
