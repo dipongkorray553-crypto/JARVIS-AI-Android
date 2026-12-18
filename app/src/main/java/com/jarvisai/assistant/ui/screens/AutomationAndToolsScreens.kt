@@ -10,8 +10,10 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
@@ -41,6 +43,19 @@ fun PhoneAutomationDashboardScreen(
     val context = LocalContext.current
     val flashlightOn by automationViewModel.flashlightOn.collectAsState()
     val outcome by automationViewModel.lastOutcome.collectAsState()
+    val auditLog by automationViewModel.auditLog.collectAsState()
+    var auditQuery by remember { mutableStateOf("") }
+    var auditStatusFilter by remember { mutableStateOf<AutomationFilter.Status?>(null) }
+    val auditRows = auditLog.map {
+        AutomationFilter.Row(
+            actionId = it.actionId,
+            label = it.intentLabel,
+            message = it.message,
+            success = it.success,
+            pendingConfirmation = it.pendingConfirmation,
+            timestampMillis = it.timestampMillis
+        )
+    }
     var volumePct by remember { mutableFloatStateOf(automationViewModel.getVolumePercent().toFloat()) }
     var brightnessPct by remember { mutableFloatStateOf(automationViewModel.getBrightnessPercent().toFloat()) }
     var ytQuery by remember { mutableStateOf("") }
@@ -78,6 +93,105 @@ fun PhoneAutomationDashboardScreen(
                 GlassCard(borderColor = if (res.success) JarvisColors.NeonCyan else JarvisColors.WarningAmber) {
                     Text(res.message, color = if (res.success) JarvisColors.NeonCyan else JarvisColors.WarningAmber, fontSize = 13.sp)
                 }
+            }
+
+            // ---------- Activity Center: real execution history only ----------
+            GlassCard {
+                Text("ACTIVITY CENTER", style = MaterialTheme.typography.labelMedium)
+                Spacer(Modifier.height(6.dp))
+                val summary = AutomationFilter.summarize(auditRows)
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    StatusDot(active = true, activeColor = JarvisColors.SuccessGreen, inactiveColor = JarvisColors.SuccessGreen, label = "${summary.success} ok")
+                    Spacer(Modifier.width(10.dp))
+                    StatusDot(active = true, activeColor = JarvisColors.DangerRed, inactiveColor = JarvisColors.DangerRed, label = "${summary.failed} failed")
+                    Spacer(Modifier.width(10.dp))
+                    StatusDot(active = true, activeColor = JarvisColors.WarningAmber, inactiveColor = JarvisColors.WarningAmber, label = "${summary.awaitingConfirmation} pending")
+                }
+                Spacer(Modifier.height(8.dp))
+                OutlinedTextField(
+                    value = auditQuery,
+                    onValueChange = { auditQuery = it },
+                    label = { Text("Search activity") },
+                    modifier = Modifier.fillMaxWidth(),
+                    singleLine = true
+                )
+                Spacer(Modifier.height(6.dp))
+                Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    FilterChip(
+                        selected = auditStatusFilter == null,
+                        onClick = { auditStatusFilter = null },
+                        label = { Text("All") }
+                    )
+                    AutomationFilter.Status.values().forEach { status ->
+                        FilterChip(
+                            selected = auditStatusFilter == status,
+                            onClick = {
+                                auditStatusFilter = if (auditStatusFilter == status) null else status
+                            },
+                            label = { Text(AutomationFilter.statusLabel(status)) }
+                        )
+                    }
+                }
+                Spacer(Modifier.height(6.dp))
+                val visible = AutomationFilter.filter(auditRows, auditQuery, auditStatusFilter)
+                if (visible.isEmpty()) {
+                    EmptyState(
+                        title = if (auditRows.isEmpty()) "No automation activity yet" else "No activity matches",
+                        hint = if (auditRows.isEmpty()) {
+                            "Executed device actions will appear here."
+                        } else {
+                            "Try another word or clear the filter."
+                        }
+                    )
+                } else {
+                    visible.take(20).forEach { entry ->
+                        val status = AutomationFilter.statusOf(entry)
+                        val color = when (status) {
+                            AutomationFilter.Status.SUCCESS -> JarvisColors.SuccessGreen
+                            AutomationFilter.Status.FAILED -> JarvisColors.DangerRed
+                            AutomationFilter.Status.AWAITING_CONFIRMATION -> JarvisColors.WarningAmber
+                        }
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 3.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            StatusDot(active = true, activeColor = color, inactiveColor = color)
+                            Spacer(Modifier.width(8.dp))
+                            Column(Modifier.weight(1f)) {
+                                Text(
+                                    entry.label,
+                                    color = JarvisColors.TextPrimary,
+                                    fontSize = 12.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    entry.message,
+                                    color = JarvisColors.TextSecondary,
+                                    fontSize = 10.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            Text(
+                                android.text.format.DateFormat.format("HH:mm:ss", entry.timestampMillis).toString(),
+                                color = JarvisColors.TextSecondary,
+                                fontSize = 10.sp
+                            )
+                        }
+                    }
+                }
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    "History is kept in memory for this app session (last 50 actions) and cannot be cleared separately.",
+                    fontSize = 10.sp,
+                    color = JarvisColors.TextSecondary
+                )
             }
 
             GlassCard {
