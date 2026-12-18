@@ -103,6 +103,7 @@ dependencies {
     implementation(libs.mlkit.text.recognition)
     implementation(libs.mlkit.barcode.scanning)
     implementation(libs.mlkit.face.detection)
+    implementation(libs.mlkit.objectdetection)
 
     debugImplementation(libs.androidx.compose.ui.tooling)
 

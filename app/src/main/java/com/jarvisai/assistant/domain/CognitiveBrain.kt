@@ -1,6 +1,8 @@
 package com.jarvisai.assistant.domain
 
 import com.jarvisai.assistant.domain.brain.*
+import com.jarvisai.assistant.domain.vision.SceneFrame
+import com.jarvisai.assistant.domain.vision.SceneUnderstandingEngine
 
 /** Pure routing plan. Android effects and all execution remain in their existing modules. */
 sealed interface CognitivePlan {
@@ -42,27 +44,47 @@ class CognitiveBrain {
             variation = variation
         )
 
+    /**
+     * Compatibility overload for callers that only have face cues and OCR text. It routes
+     * through the same scene engine with an empty object list so no object names are invented.
+     */
     fun answerVisionQuestion(
         question: String,
         observation: VisionObservation,
         visibleText: String,
         languageCode: String
     ): String {
-        val wantsText = question.contains("text", ignoreCase = true) || question.contains("লেখা") || question.contains("পড়")
-        if (wantsText && visibleText.isNotBlank()) {
-            return if (languageCode.startsWith("bn", ignoreCase = true)) "ক্যামেরায় দেখা লেখা: $visibleText" else "Text visible in the camera: $visibleText"
-        }
-        val asksObjects = listOf("what is", "what do you see", "describe", "object", "see", "দেখ", "বস্তু", "জিনিস").any { question.contains(it, ignoreCase = true) }
-        if (asksObjects) {
-            return if (languageCode.startsWith("bn", ignoreCase = true)) {
-                "এই সংস্করণে আমি মুখের অবস্থান ও দৃশ্যমান লেখা বিশ্লেষণ করতে পারি। সাধারণ বস্তু শনাক্ত করার মডেল এখনো যুক্ত হয়নি।"
-            } else {
-                "This version can track faces and read visible text. A general object recognition model is not integrated yet."
-            }
-        }
-        val greeting = respondToVision(observation, languageCode)
-        return greeting ?: if (languageCode.startsWith("bn", ignoreCase = true)) "ক্যামেরায় এখনো কোনো মুখ দেখা যাচ্ছে না।" else "I do not see a face in the current camera frame."
+        val frame = SceneFrame(
+            observedAtMillis = 1L,
+            sequence = 1L,
+            cameraActive = true,
+            objects = emptyList(),
+            faceCount = observation.faceCount,
+            smilingCue = observation.smilingCue,
+            eyesClosedCue = observation.eyesClosedCue,
+            ocrText = visibleText,
+            ocrObservedAtMillis = if (visibleText.isBlank()) 0L else 1L
+        )
+        return SceneUnderstandingEngine.answer(
+            question = question,
+            frame = frame,
+            nowMillis = 1L,
+            languageCode = languageCode
+        ).text
     }
+
+    /** Current-frame question answering grounded in on-device object/face/OCR observations. */
+    fun answerVisionQuestion(
+        question: String,
+        frame: SceneFrame?,
+        nowMillis: Long,
+        languageCode: String
+    ): String = SceneUnderstandingEngine.answer(
+        question = question,
+        frame = frame,
+        nowMillis = nowMillis,
+        languageCode = languageCode
+    ).text
 
     fun plan(
         input: String,

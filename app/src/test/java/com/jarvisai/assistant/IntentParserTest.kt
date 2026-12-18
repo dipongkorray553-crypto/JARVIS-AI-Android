@@ -100,4 +100,50 @@ class IntentParserTest {
         assertEquals("open YouTube", IntentParser.stripWakePhrase("Hey Jarvis, open YouTube", "Hey Jarvis"))
         assertEquals("রেলসে যাও", IntentParser.stripWakePhrase("Hey Jarvis রেলসে যাও", "Hey Jarvis"))
     }
+
+    @Test
+    fun parsesNotificationReadingInThreeLanguages() {
+        assertEquals(AssistantIntent.ReadNotifications, IntentParser.parse("read my notifications"))
+        assertEquals(AssistantIntent.ReadNotifications, IntentParser.parse("check notifications"))
+        assertEquals(AssistantIntent.ReadNotifications, IntentParser.parse("নোটিফিকেশন পড়ো"))
+        assertEquals(AssistantIntent.ReadNotifications, IntentParser.parse("नोटिफिकेशन पढ़ो"))
+    }
+
+    @Test
+    fun politeRequestsAndSynonymsMapToTheSameIntent() {
+        assertEquals(AssistantIntent.IncreaseVolume, IntentParser.parse("please turn up the volume"))
+        assertEquals(AssistantIntent.DecreaseVolume, IntentParser.parse("could you turn the volume down"))
+        assertEquals(AssistantIntent.Flashlight(true), IntentParser.parse("can you switch on the flashlight"))
+        assertEquals(AssistantIntent.BatteryStatus, IntentParser.parse("hey jarvis how much battery"))
+    }
+
+    @Test
+    fun bengaliAndHindiVariationsAreUnderstood() {
+        assertEquals(AssistantIntent.IncreaseVolume, IntentParser.parse("দয়া করে আওয়াজ বাড়াও"))
+        assertEquals(AssistantIntent.DecreaseVolume, IntentParser.parse("ভলিউম কমাও"))
+        assertEquals(AssistantIntent.IncreaseVolume, IntentParser.parse("कृपया आवाज़ तेज करो"))
+        assertEquals(AssistantIntent.OpenWifiSettings, IntentParser.parse("ওয়াইফাই খোলো"))
+        assertEquals(AssistantIntent.MediaPlayPause, IntentParser.parse("গান চালাও"))
+    }
+
+    @Test
+    fun callConfirmationSurvivesDialSynonym() {
+        assertTrue(IntentParser.parse("please dial Rahim") is AssistantIntent.CallContactConfirm)
+        assertEquals("Rahim", (IntentParser.parse("dial Rahim") as AssistantIntent.CallContactConfirm).target)
+    }
+
+    @Test
+    fun ordinaryConversationDoesNotTriggerDeviceActions() {
+        assertEquals(AssistantIntent.None, IntentParser.parse("tell me a story about a flashlight"))
+        assertEquals(AssistantIntent.None, IntentParser.parse("explain how volume works in physics"))
+        assertEquals(AssistantIntent.None, IntentParser.parse("why is the battery so important for robots"))
+    }
+
+    @Test
+    fun existingSensitiveFlowsStillParseWithConfirmation() {
+        // T4 must not regress call/SMS/WhatsApp/ alarm parsing.
+        assertTrue(IntentParser.parse("call Rahim") is AssistantIntent.CallContactConfirm)
+        assertTrue(IntentParser.parse("send sms to Rahim: hello") is AssistantIntent.SendSmsConfirm)
+        assertTrue(IntentParser.parse("open YouTube") == AssistantIntent.OpenYouTube)
+    }
 }

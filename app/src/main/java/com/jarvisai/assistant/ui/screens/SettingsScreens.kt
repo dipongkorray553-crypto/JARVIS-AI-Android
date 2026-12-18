@@ -50,6 +50,7 @@ fun AiProviderSettingsScreen(
     val feedback by settingsViewModel.feedbackMessage.collectAsState()
 
     val activeConfig = providerConfigs.firstOrNull { it.type == settings.activeProvider }
+    val termuxConnection by com.jarvisai.assistant.ui.components.TermuxConnectionBus.state.collectAsState()
     var modelInput by remember(settings.activeProvider, activeConfig?.model) {
         mutableStateOf(activeConfig?.model ?: settings.activeProvider.defaultModel)
     }
@@ -67,7 +68,7 @@ fun AiProviderSettingsScreen(
         ) {
             JarvisTopBar(
                 title = "AI Provider Settings",
-                subtitle = "7 OpenAI-Compatible & Dedicated Providers",
+                subtitle = "8 OpenAI-Compatible & Dedicated Providers",
                 onBack = onBack
             )
 
@@ -78,6 +79,31 @@ fun AiProviderSettingsScreen(
                         TextButton(onClick = { settingsViewModel.clearFeedback() }) { Text("OK") }
                     }
                 }
+
+            // Real loopback gateway state; "Connected" only after an actual check.
+            GlassCard(borderColor = JarvisColors.NeonCyan.copy(alpha = 0.4f)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text("Termux local gateway", style = MaterialTheme.typography.titleMedium)
+                        Text(
+                            "${termuxConnection.statusLabel} · ${termuxConnection.endpoint}",
+                            fontSize = 11.sp,
+                            color = JarvisColors.TextSecondary
+                        )
+                        Text(
+                            "Auth: ${termuxConnection.authLabel} · Models: ${termuxConnection.modelCount}" +
+                                (termuxConnection.lastLatencyMs?.let { " · Last check: $it ms" } ?: ""),
+                            fontSize = 10.sp,
+                            color = JarvisColors.TextSecondary
+                        )
+                    }
+                    com.jarvisai.assistant.ui.components.StatusDot(
+                        active = termuxConnection.status ==
+                            com.jarvisai.assistant.domain.termux.TermuxConnectionStatus.CONNECTED,
+                        activeColor = JarvisColors.SuccessGreen
+                    )
+                }
+            }
             }
 
             GlassCard {
@@ -158,6 +184,14 @@ fun AiProviderSettingsScreen(
                     Text("Save Custom Endpoint")
                 }
 
+                if (settings.activeProvider == AiProviderType.TERMUX_LOCAL) {
+                    Spacer(Modifier.height(10.dp))
+                    Text("Termux Local Server (same device via Termux)", fontSize = 12.sp, color = JarvisColors.TextSecondary)
+                    OutlinedButton(onClick = { settingsViewModel.testConnectionFor(settings.activeProvider) }) {
+                        Text("Test Connection")
+                    }
+                }
+
                 Spacer(Modifier.height(10.dp))
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Column(Modifier.weight(1f)) {
@@ -232,7 +266,7 @@ fun ApiKeyManagementScreen(
                         OutlinedTextField(
                             value = keyText,
                             onValueChange = { keyText = it },
-                            label = { Text("${cfg.type.displayName} API Key") },
+                            label = { Text(if (cfg.type == AiProviderType.TERMUX_LOCAL) "Gateway API Token (optional)" else "${cfg.type.displayName} API Key") },
                             modifier = Modifier.fillMaxWidth(),
                             singleLine = true,
                             visualTransformation = if (visible) VisualTransformation.None else PasswordVisualTransformation(),
@@ -328,6 +362,39 @@ fun ElevenLabsSettingsScreen(
             feedback?.let { msg ->
                 GlassCard(borderColor = JarvisColors.NeonCyan) {
                     Text(msg, color = JarvisColors.NeonCyan, fontSize = 12.sp)
+                }
+            }
+
+            GlassCard {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text("VOICE CAPABILITY", style = MaterialTheme.typography.labelMedium)
+                        Spacer(Modifier.height(4.dp))
+                        Text(
+                            "Bengali voice: ${if (voiceStatus.bengaliVoiceInstalled) "installed" else "missing"}" +
+                                (if (voiceStatus.bengaliOfflineVoiceInstalled) " · offline capable" else ""),
+                            fontSize = 11.sp,
+                            color = JarvisColors.TextSecondary
+                        )
+                        Text(
+                            "Delivery: ${voiceStatus.delivery.label} · " +
+                                if (voiceStatus.networkAvailable) "network available" else "offline",
+                            fontSize = 11.sp,
+                            color = JarvisColors.TextSecondary
+                        )
+                    }
+                    com.jarvisai.assistant.ui.components.StatusDot(
+                        active = voiceStatus.bengaliVoiceInstalled,
+                        activeColor = JarvisColors.ModuleVoice
+                    )
+                }
+                if (voiceStatus.ttsOfflineFallbackHint.isNotBlank()) {
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        voiceStatus.ttsOfflineFallbackHint,
+                        fontSize = 10.sp,
+                        color = JarvisColors.TextSecondary
+                    )
                 }
             }
 
@@ -827,6 +894,21 @@ fun UserMemorySettingsScreen(
     var editValue by remember { mutableStateOf("") }
     var editProject by remember { mutableStateOf("") }
     var showForgetAll by remember { mutableStateOf(false) }
+    var memoryQuery by remember { mutableStateOf("") }
+    var memorySource by remember { mutableStateOf<String?>(null) }
+    var pendingDelete by remember { mutableStateOf<MemoryFactEntity?>(null) }
+    val memoryRows = facts.map {
+        MemoryFilter.Row(
+            id = it.id.toString(),
+            key = it.factKey,
+            value = it.factValue,
+            source = it.source,
+            updatedAt = it.updatedAt,
+            enabled = it.enabled
+        )
+    }
+    val filteredFacts = MemoryFilter.filter(memoryRows, memoryQuery, memorySource)
+        .mapNotNull { row -> facts.firstOrNull { it.id.toString() == row.id } }
 
     JarvisHudBackground {
         Column(modifier = Modifier.fillMaxSize()) {
@@ -937,6 +1019,14 @@ fun UserMemorySettingsScreen(
                             modifier = Modifier.fillMaxWidth(),
                             singleLine = true
                         )
+                        if (MemoryFilter.isDuplicateKey(memoryRows, keyInput)) {
+                            Spacer(Modifier.height(4.dp))
+                            Text(
+                                "A memory with this key exists; storing will update it.",
+                                fontSize = 11.sp,
+                                color = JarvisColors.WarningAmber
+                            )
+                        }
                         Spacer(Modifier.height(8.dp))
                         Button(onClick = {
                             productivityViewModel.addMemoryFact(keyInput, valInput, projectInput)
@@ -949,7 +1039,60 @@ fun UserMemorySettingsScreen(
                     }
                 }
 
-                items(facts, key = { it.id }) { fact ->
+                item {
+                    GlassCard {
+                        Text("PERSISTENT MEMORY", style = MaterialTheme.typography.labelMedium)
+                        Spacer(Modifier.height(4.dp))
+                        Text(
+                            "These are durable, user-approved facts - separate from conversation history. Only enabled facts are shared with the AI while memory is on.",
+                            fontSize = 11.sp,
+                            color = JarvisColors.TextSecondary
+                        )
+                        Spacer(Modifier.height(8.dp))
+                        OutlinedTextField(
+                            value = memoryQuery,
+                            onValueChange = { memoryQuery = it },
+                            label = { Text("Search memories") },
+                            modifier = Modifier.fillMaxWidth(),
+                            singleLine = true
+                        )
+                        Spacer(Modifier.height(6.dp))
+                        Row(
+                            modifier = Modifier.horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            FilterChip(
+                                selected = memorySource == null,
+                                onClick = { memorySource = null },
+                                label = { Text("All") }
+                            )
+                            MemoryFilter.sources(memoryRows).forEach { source ->
+                                FilterChip(
+                                    selected = memorySource == source,
+                                    onClick = {
+                                        memorySource = if (memorySource == source) null else source
+                                    },
+                                    label = { Text(source) }
+                                )
+                            }
+                        }
+                    }
+                }
+
+                if (filteredFacts.isEmpty()) {
+                    item {
+                        EmptyState(
+                            title = if (facts.isEmpty()) "No memories yet" else "No memories match",
+                            hint = if (facts.isEmpty()) {
+                                "Facts you approve will appear here."
+                            } else {
+                                "Try another word or clear the filter."
+                            }
+                        )
+                    }
+                }
+
+                items(filteredFacts, key = { it.id }) { fact ->
                     GlassCard {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Checkbox(
@@ -961,6 +1104,11 @@ fun UserMemorySettingsScreen(
                                 Text(fact.factValue, style = MaterialTheme.typography.bodyMedium)
                                 Text(
                                     "Source: ${fact.source} • Confidence: ${(fact.confidence.coerceIn(0.0, 1.0) * 100).toInt()}%",
+                                    fontSize = 10.sp,
+                                    color = JarvisColors.TextSecondary
+                                )
+                                Text(
+                                    "Updated: ${android.text.format.DateFormat.format("yyyy-MM-dd HH:mm", fact.updatedAt)}",
                                     fontSize = 10.sp,
                                     color = JarvisColors.TextSecondary
                                 )
@@ -987,7 +1135,7 @@ fun UserMemorySettingsScreen(
                             }) {
                                 Icon(Icons.Default.Edit, contentDescription = "Edit", tint = JarvisColors.NeonCyan)
                             }
-                            IconButton(onClick = { productivityViewModel.deleteMemoryFact(fact) }) {
+                            IconButton(onClick = { pendingDelete = fact }) {
                                 Icon(Icons.Default.Delete, contentDescription = "Delete", tint = JarvisColors.DangerRed)
                             }
                         }
@@ -995,6 +1143,29 @@ fun UserMemorySettingsScreen(
                 }
             }
         }
+    }
+
+    pendingDelete?.let { fact ->
+        AlertDialog(
+            onDismissRequest = { pendingDelete = null },
+            containerColor = JarvisColors.SurfaceDark,
+            title = { Text("Delete this memory?", color = JarvisColors.DangerRed) },
+            text = {
+                Text(
+                    "${fact.factKey}: ${fact.factValue}\n\nThis permanently removes it from persistent memory.",
+                    color = JarvisColors.TextPrimary
+                )
+            },
+            confirmButton = {
+                Button(onClick = {
+                    productivityViewModel.deleteMemoryFact(fact)
+                    pendingDelete = null
+                }) { Text("Delete", color = JarvisColors.DangerRed) }
+            },
+            dismissButton = {
+                OutlinedButton(onClick = { pendingDelete = null }) { Text("Cancel") }
+            }
+        )
     }
 
     editingFact?.let { fact ->
@@ -1110,6 +1281,129 @@ fun AboutJarvisScreen(onBack: () -> Unit) {
                     "• Chat prompts and enabled memory facts are transmitted via TLS directly to your chosen AI provider endpoint.\n• Voice synthesis requests are sent to ElevenLabs only when enabled and configured with your key.\n• Web research queries are sent to DuckDuckGo / Wikipedia.\n• Your API keys never leave your device except as Authorization headers to your selected endpoints.",
                     style = MaterialTheme.typography.bodyMedium
                 )
+            }
+        }
+    }
+}
+
+@Composable
+private fun SettingsToggleRow(
+    title: String,
+    subtitle: String,
+    checked: Boolean,
+    onChange: (Boolean) -> Unit
+) {
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 2.dp)
+    ) {
+        Column(Modifier.weight(1f)) {
+            Text(title, color = JarvisColors.TextPrimary, fontSize = 13.sp)
+            Text(subtitle, color = JarvisColors.TextSecondary, fontSize = 10.sp)
+        }
+        Switch(checked = checked, onCheckedChange = onChange)
+    }
+}
+
+@Composable
+private fun SettingsLinkRow(title: String, onClick: () -> Unit) {
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onClick)
+            .padding(vertical = 8.dp)
+    ) {
+        Text(title, color = JarvisColors.NeonCyan, fontSize = 13.sp, modifier = Modifier.weight(1f))
+        Icon(
+            Icons.Default.ChevronRight,
+            contentDescription = null,
+            tint = JarvisColors.TextSecondary,
+            modifier = Modifier.size(16.dp)
+        )
+    }
+}
+
+/**
+ * Settings hub. Every row navigates to an existing screen and every switch
+ * writes an existing persisted setting - no decorative controls.
+ */
+@Composable
+fun SettingsCenterScreen(
+    settings: JarvisSettings,
+    settingsViewModel: SettingsViewModel,
+    onBack: () -> Unit,
+    onNavigate: (String) -> Unit
+) {
+    JarvisHudBackground {
+        Column(Modifier.fillMaxSize()) {
+            JarvisTopBar(
+                title = "Settings Center",
+                subtitle = "Assistant · Voice · Providers · Privacy · System",
+                onBack = onBack
+            )
+            LazyColumn(
+                contentPadding = PaddingValues(16.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+                modifier = Modifier.weight(1f)
+            ) {
+                item {
+                    GlassCard {
+                        Text("ASSISTANT", style = MaterialTheme.typography.labelMedium)
+                        Spacer(Modifier.height(4.dp))
+                        SettingsToggleRow(
+                            "Inject user memory",
+                            "Include approved facts in AI prompts",
+                            settings.memoryEnabled
+                        ) { settingsViewModel.setMemoryEnabled(it) }
+                        SettingsToggleRow(
+                            "Stream replies",
+                            "Show partial AI output while generating",
+                            settings.streamingEnabled
+                        ) { settingsViewModel.setStreamingEnabled(it) }
+                        SettingsToggleRow(
+                            "Low power mode",
+                            "Slower, cheaper animations",
+                            settings.lowPowerMode
+                        ) { settingsViewModel.setLowPowerMode(it) }
+                        Spacer(Modifier.height(6.dp))
+                        SettingsLinkRow("Personalization & persona") { onNavigate(JarvisRoutes.PERSONALIZATION) }
+                        SettingsLinkRow("Language (EN / বাংলা / हिन्दी)") { onNavigate(JarvisRoutes.LANGUAGE_SETTINGS) }
+                        SettingsLinkRow("Persistent memory") { onNavigate(JarvisRoutes.USER_MEMORY) }
+                    }
+                }
+                item {
+                    GlassCard {
+                        Text("VOICE", style = MaterialTheme.typography.labelMedium)
+                        Spacer(Modifier.height(4.dp))
+                        SettingsLinkRow("Voice Studio & engines") { onNavigate(JarvisRoutes.ELEVENLABS_SETTINGS) }
+                        SettingsLinkRow("Voice profiles") { onNavigate(JarvisRoutes.VOICE_PROFILE_MANAGER) }
+                    }
+                }
+                item {
+                    GlassCard {
+                        Text("AI PROVIDERS & PRIVACY", style = MaterialTheme.typography.labelMedium)
+                        Spacer(Modifier.height(4.dp))
+                        SettingsLinkRow("AI providers") { onNavigate(JarvisRoutes.PROVIDER_SETTINGS) }
+                        SettingsLinkRow("API key vault") { onNavigate(JarvisRoutes.API_KEY_MANAGEMENT) }
+                        SettingsLinkRow("Permissions") { onNavigate(JarvisRoutes.PERMISSION_DASHBOARD) }
+                    }
+                }
+                item {
+                    GlassCard {
+                        Text("SYSTEM", style = MaterialTheme.typography.labelMedium)
+                        Spacer(Modifier.height(4.dp))
+                        SettingsToggleRow(
+                            "Resume voice after reboot",
+                            "Requires the Android boot permission",
+                            settings.resumeAfterBoot
+                        ) { settingsViewModel.setResumeAfterBoot(it) }
+                        SettingsLinkRow("Diagnostics") { onNavigate(JarvisRoutes.SERVICE_DIAGNOSTICS) }
+                        SettingsLinkRow("About JARVIS") { onNavigate(JarvisRoutes.ABOUT) }
+                    }
+                }
             }
         }
     }
