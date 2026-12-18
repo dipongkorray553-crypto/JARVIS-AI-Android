@@ -757,8 +757,7 @@ fun ConnectedModuleLayout(
             Box(
                 modifier = Modifier
                     .offset(x = (nodeX - 60f).dp, y = (nodeY - 60f).dp)
-                    .size(120.dp)
-                    .clickable { onModuleClick(module.id) },
+                    .size(120.dp),
                 contentAlignment = Alignment.Center
             ) {
                 ModuleNode(
@@ -766,7 +765,9 @@ fun ConnectedModuleLayout(
                     icon = module.icon,
                     accent = module.accent,
                     active = activeModule == module.id,
-                    onClick = {}
+                    // Single real handler: ModuleNode owns the 120 dp click area,
+                    // so there is no dead nested onClick and no double navigation.
+                    onClick = { onModuleClick(module.id) }
                 )
             }
         }
