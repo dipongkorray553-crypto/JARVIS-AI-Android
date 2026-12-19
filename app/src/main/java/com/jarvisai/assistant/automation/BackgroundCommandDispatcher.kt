@@ -13,6 +13,7 @@ import com.jarvisai.assistant.JarvisApplication
 import com.jarvisai.assistant.data.preferences.AppSettingsStore
 import com.jarvisai.assistant.data.repository.ProductivityRepository
 import com.jarvisai.assistant.domain.AssistantIntent
+import com.jarvisai.assistant.domain.DeviceActionPolicy
 import com.jarvisai.assistant.domain.IntentParser
 import com.jarvisai.assistant.domain.PersonalizationReply
 import com.jarvisai.assistant.domain.PersonalizationSettings
@@ -49,8 +50,7 @@ class BackgroundCommandDispatcher(
         val personalization = personalizationStore.current()
         val intents = IntentParser.parseSequence(text, System.currentTimeMillis())
         if (intents.isEmpty()) return
-        val sensitiveIndex = intents.indexOfFirst(::requiresConfirmation)
-        if (sensitiveIndex >= 0 && sensitiveIndex != intents.lastIndex) {
+        if (!DeviceActionPolicy.allowsChain(intents)) {
             speak(
                 "This command chain contains a sensitive action before its last step. I stopped without running it. Give the sensitive action as a separate command.",
                 personalization,
@@ -188,14 +188,6 @@ class BackgroundCommandDispatcher(
         putExtra(MainActivity.EXTRA_PENDING_ACTION_BODY, body)
     }
 
-    private fun requiresConfirmation(intent: AssistantIntent): Boolean = when (intent) {
-        is AssistantIntent.CallContactConfirm,
-        is AssistantIntent.SendSmsConfirm,
-        is AssistantIntent.WhatsAppVideoCallConfirm,
-        is AssistantIntent.WhatsAppMessageConfirm -> true
-        else -> false
-    }
-
     private fun intentLabel(intent: AssistantIntent): String = when (intent) {
         is AssistantIntent.Flashlight -> if (intent.enabled) "turn on flashlight" else "turn off flashlight"
         AssistantIntent.IncreaseVolume -> "increase volume"
@@ -225,6 +217,7 @@ class BackgroundCommandDispatcher(
         AssistantIntent.OpenQrScanner -> "open QR scanner"
         AssistantIntent.EnableBackgroundMode -> "enable background mode"
         AssistantIntent.DisableBackgroundMode -> "disable background mode"
+        AssistantIntent.ReadNotifications -> "read notifications"
         AssistantIntent.None -> "unknown command"
     }
 

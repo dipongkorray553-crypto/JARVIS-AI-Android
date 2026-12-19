@@ -21,6 +21,7 @@ import com.jarvisai.assistant.security.PersonalizationStore
 import com.jarvisai.assistant.security.SecretStore
 import com.jarvisai.assistant.voice.OnlineTtsClient
 import com.jarvisai.assistant.voice.TtsVoiceInspector
+import com.jarvisai.assistant.voice.VoiceSessionCoordinator
 import com.jarvisai.assistant.voice.VoiceOutputEngine
 import com.jarvisai.assistant.voice.VoiceRecognizerManager
 import okhttp3.OkHttpClient
@@ -40,6 +41,55 @@ val appModule = module {
     single { get<JarvisDatabase>().reminderDao() }
     single { get<JarvisDatabase>().memoryDao() }
     single { get<JarvisDatabase>().voiceProfileDao() }
+    single { get<JarvisDatabase>().skillDao() }
+
+    // S8 Skills foundation: local storage, registry, importer/updater.
+    single { com.jarvisai.assistant.data.skills.SkillFileStore(java.io.File(androidContext().filesDir, "skills")) }
+    single<com.jarvisai.assistant.domain.skills.SkillRegistry> {
+        com.jarvisai.assistant.data.skills.RoomSkillRegistry(
+            get(),
+            com.jarvisai.assistant.data.skills.SkillManifestParser::parseManifest,
+            get()
+        )
+    }
+    single {
+        com.jarvisai.assistant.domain.skills.SkillLoader(
+            get<com.jarvisai.assistant.data.skills.SkillFileStore>().rootDir,
+            com.jarvisai.assistant.data.skills.SkillManifestParser::parseManifest
+        )
+    }
+    single {
+        com.jarvisai.assistant.domain.skills.SkillCreator(
+            java.io.File(androidContext().filesDir, "skill_drafts"),
+            com.jarvisai.assistant.data.skills.SkillManifestParser::parseManifest
+        )
+    }
+    // Concrete alias so coordinated uninstall (RoomSkillRegistry.uninstallCompletely) stays reachable.
+    single { get<com.jarvisai.assistant.domain.skills.SkillRegistry>() as com.jarvisai.assistant.data.skills.RoomSkillRegistry }
+    single { com.jarvisai.assistant.data.skills.GitHubSkillImporter(get(), get(), get()) }
+    single {
+        com.jarvisai.assistant.data.skills.GitHubSkillUpdater(
+            get(),
+            get(),
+            get(),
+            com.jarvisai.assistant.data.skills.SkillManifestParser::parseManifest
+        )
+    }
+    // S9: declarative Skill action adapter. Sensitive intents are returned for
+    // the existing confirmation dialog; it never executes them itself.
+    single {
+        com.jarvisai.assistant.domain.cognitive.SkillExecutionAdapter(
+            executeIntent = { intent ->
+                get<PhoneAutomationManager>().execute(intent).let { outcome ->
+                    if (outcome.success) outcome.message else null
+                }
+            },
+            recordAudit = { skillId, version, action, result, detail ->
+                get<com.jarvisai.assistant.domain.skills.SkillRegistry>()
+                    .recordExecution(skillId, result, "$action v$version: $detail")
+            }
+        )
+    }
 
     single<Gson> { GsonBuilder().setLenient().create() }
 
@@ -67,12 +117,25 @@ val appModule = module {
     single { ProductivityRepository(get(), get(), get(), get()) }
     single { PhoneAutomationManager(androidContext(), get()) }
     single { BackgroundCommandDispatcher(androidContext(), get(), get(), get(), get(), get()) }
-    single { VoiceRecognizerManager(androidContext()) }
+    single { VoiceSessionCoordinator() }
+    single { VoiceRecognizerManager(androidContext(), get()) }
     single { TtsVoiceInspector(androidContext()) }
     single { OnlineTtsClient(androidContext(), get()) }
-    single { VoiceOutputEngine(androidContext(), get(), get(), get(), get(), get(), get()) }
+    single {
+        com.jarvisai.assistant.voice.TermuxNeuralTtsClient(
+            okHttpClient = get(),
+            gson = get(),
+            cacheDir = java.io.File(androidContext().cacheDir, "neural_tts")
+        )
+    }
+    single { VoiceOutputEngine(androidContext(), get(), get(), get(), get(), get(), get(), get(), get()) }
 
-    viewModel { ChatViewModel(get(), get(), get(), get(), get(), get(), get(), get(), get(), get()) }
+    viewModel {
+        com.jarvisai.assistant.presentation.SkillCenterViewModel(
+            get(), get(), get(), get(), get(), get()
+        )
+    }
+    viewModel { ChatViewModel(get(), get(), get(), get(), get(), get(), get(), get(), get(), get(), get(), get()) }
     viewModel { SettingsViewModel(get(), get(), get(), get(), get(), get(), get()) }
     viewModel { ProductivityViewModel(get(), get(), get()) }
     viewModel { AutomationViewModel(get()) }

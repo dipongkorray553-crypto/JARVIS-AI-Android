@@ -40,9 +40,12 @@ class VisionContextEngineTest {
         assertTrue(response.orEmpty().contains("দৃশ্যমান ইঙ্গিত"))
     }
 
-    @Test fun cognitiveBrainDoesNotInventObjectRecognition() {
+    @Test fun cognitiveBrainAnswersQuestionsWithoutInventingUnobservedObjects() {
         val answer = CognitiveBrain().answerVisionQuestion("What is this object?", VisionObservation(1, false, false), "", "en")
-        assertTrue(answer.contains("not integrated yet"))
+        assertFalse(answer.contains("not integrated yet", ignoreCase = true))
+        assertTrue(answer.contains("face"))
+        assertFalse(answer.contains("bottle", ignoreCase = true))
+        assertFalse(answer.contains("laptop", ignoreCase = true))
     }
 
     @Test fun cognitiveBrainAnswersTextQuestionFromOcrResult() {
