@@ -36,6 +36,12 @@ class LlmChatClient(
         apiKey: String,
         messages: List<ChatMessageDto>
     ): Flow<StreamChunk> = callbackFlow {
+        val endpointError = EndpointSecurity.validateEndpoint(config.effectiveBaseUrl)
+        if (endpointError != null) {
+            trySend(StreamChunk.Failure(endpointError))
+            close()
+            return@callbackFlow
+        }
         val url = "${config.effectiveBaseUrl}/chat/completions"
         val payload = gson.toJson(
             ChatCompletionRequest(
@@ -97,6 +103,10 @@ class LlmChatClient(
         messages: List<ChatMessageDto>,
         maxAttempts: Int = 3
     ): Result<String> = withContext(Dispatchers.IO) {
+        val endpointError = EndpointSecurity.validateEndpoint(config.effectiveBaseUrl)
+        if (endpointError != null) {
+            return@withContext Result.failure(IllegalStateException(endpointError))
+        }
         var lastError: Throwable? = null
         repeat(maxAttempts) { attempt ->
             try {
@@ -137,7 +147,8 @@ class LlmChatClient(
                 return@withContext Result.failure(e)
             }
             if (attempt < maxAttempts - 1) {
-                delay(750L * (attempt + 1))
+                // Exponential backoff (750, 1500, 3000 … capped), never an infinite retry.
+                delay(com.jarvisai.assistant.domain.termux.TermuxConnectionClassifier.retryDelayMillis(attempt))
             }
         }
         Result.failure(lastError ?: IOException("Failed to contact ${config.provider.displayName}"))
@@ -148,6 +159,8 @@ class LlmChatClient(
         apiKey: String
     ): Result<List<String>> = withContext(Dispatchers.IO) {
         runCatching {
+            val endpointError = EndpointSecurity.validateEndpoint(config.effectiveBaseUrl)
+            if (endpointError != null) error(endpointError)
             val url = "${config.effectiveBaseUrl}/models"
             val request = buildAuthorizedRequest(url, config.provider, apiKey).get().build()
             okHttpClient.newCall(request).execute().use { response ->
@@ -168,8 +181,10 @@ class LlmChatClient(
     ): Request.Builder {
         val builder = Request.Builder()
             .url(url)
-            .header("Authorization", "Bearer $apiKey")
             .header("Content-Type", "application/json")
+        if (apiKey.isNotBlank()) {
+            builder.header("Authorization", "Bearer $apiKey")
+        }
 
         if (provider == AiProviderType.OPENROUTER) {
             builder.header("HTTP-Referer", "https://github.com/jarvis-ai-android")

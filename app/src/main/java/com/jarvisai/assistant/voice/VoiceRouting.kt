@@ -53,7 +53,10 @@ data class VoiceStatusSnapshot(
     val bengaliOfflineVoiceInstalled: Boolean = false,
     val availableVoices: List<String> = emptyList(),
     val networkAvailable: Boolean = false,
-    val lastUpdatedMillis: Long = 0L
+    val lastUpdatedMillis: Long = 0L,
+    val sttOfflineGuaranteed: Boolean = false,
+    val sttSummary: String = "",
+    val ttsOfflineFallbackHint: String = ""
 )
 
 object VoiceRouting {

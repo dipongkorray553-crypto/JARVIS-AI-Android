@@ -38,6 +38,17 @@ enum class AssistantLanguage(
     }
 }
 
+enum class AssistantAvatarMode {
+    ORB,
+    FEMALE,
+    MALE;
+
+    companion object {
+        fun fromStored(value: String?): AssistantAvatarMode =
+            entries.firstOrNull { it.name == value } ?: ORB
+    }
+}
+
 data class JarvisSettings(
     val onboardingCompleted: Boolean = false,
     val activeProvider: AiProviderType = AiProviderType.OPENAI,
@@ -50,6 +61,10 @@ data class JarvisSettings(
     val speechRate: Float = 1.0f,
     val speechPitch: Float = 1.0f,
     val lowPowerMode: Boolean = false,
+    val avatarMode: AssistantAvatarMode = AssistantAvatarMode.ORB,
+    val initiativeLevel: String = "BALANCED",
+    /** Encoded BrainStateSnapshot: JARVIS's own context, independent of any LLM provider. */
+    val brainStateJson: String = "",
     val orbDoubleTapEnabled: Boolean = false,
     val orbLongPressEnabled: Boolean = false,
     val floatingOrbEnabled: Boolean = false,
@@ -60,6 +75,10 @@ data class JarvisSettings(
     val professionalBengaliVoice: Boolean = false,
     val backgroundCommandMode: Boolean = false,
     val streamingEnabled: Boolean = true,
+    /** Optional local neural (Mithi) TTS via the Termux loopback server. Off by default. */
+    val localNeuralTtsEnabled: Boolean = false,
+    val localNeuralVoice: String = "charvi",
+    val localNeuralServerUrl: String = "http://127.0.0.1:3002",
     val memoryEnabled: Boolean = true,
     val memoryRetentionDays: Int = 0,
     val customSystemPrompt: String = ""
@@ -79,6 +98,9 @@ class AppSettingsStore(private val context: Context) {
         val SPEECH_RATE = floatPreferencesKey("speech_rate")
         val SPEECH_PITCH = floatPreferencesKey("speech_pitch")
         val LOW_POWER_MODE = booleanPreferencesKey("low_power_mode")
+        val AVATAR_MODE = stringPreferencesKey("avatar_mode")
+        val INITIATIVE_LEVEL = stringPreferencesKey("initiative_level")
+        val BRAIN_STATE = stringPreferencesKey("brain_state")
         val ORB_DOUBLE_TAP = booleanPreferencesKey("orb_double_tap_enabled")
         val ORB_LONG_PRESS = booleanPreferencesKey("orb_long_press_enabled")
         val FLOATING_ORB_ENABLED = booleanPreferencesKey("floating_orb_enabled")
@@ -89,11 +111,15 @@ class AppSettingsStore(private val context: Context) {
         val PROFESSIONAL_BENGALI_VOICE = booleanPreferencesKey("professional_bengali_voice")
         val BACKGROUND_COMMAND_MODE = booleanPreferencesKey("background_command_mode")
         val STREAMING_ENABLED = booleanPreferencesKey("streaming_enabled")
+        val LOCAL_NEURAL_TTS_ENABLED = booleanPreferencesKey("local_neural_tts_enabled")
+        val LOCAL_NEURAL_VOICE = stringPreferencesKey("local_neural_voice")
+        val LOCAL_NEURAL_SERVER_URL = stringPreferencesKey("local_neural_server_url")
         val MEMORY_ENABLED = booleanPreferencesKey("memory_enabled")
         val MEMORY_RETENTION_DAYS = intPreferencesKey("memory_retention_days")
         val CUSTOM_SYSTEM_PROMPT = stringPreferencesKey("custom_system_prompt")
 
         fun modelFor(providerId: String) = stringPreferencesKey("model_$providerId")
+        val TERMUX_MODELS = stringPreferencesKey("termux_models")
         fun endpointFor(providerId: String) = stringPreferencesKey("endpoint_$providerId")
     }
 
@@ -110,6 +136,9 @@ class AppSettingsStore(private val context: Context) {
             speechRate = prefs[Keys.SPEECH_RATE] ?: 1.0f,
             speechPitch = prefs[Keys.SPEECH_PITCH] ?: 1.0f,
             lowPowerMode = prefs[Keys.LOW_POWER_MODE] ?: false,
+            avatarMode = AssistantAvatarMode.fromStored(prefs[Keys.AVATAR_MODE]),
+            initiativeLevel = prefs[Keys.INITIATIVE_LEVEL] ?: "BALANCED",
+            brainStateJson = prefs[Keys.BRAIN_STATE] ?: "",
             orbDoubleTapEnabled = prefs[Keys.ORB_DOUBLE_TAP] ?: false,
             orbLongPressEnabled = prefs[Keys.ORB_LONG_PRESS] ?: false,
             floatingOrbEnabled = prefs[Keys.FLOATING_ORB_ENABLED] ?: false,
@@ -120,6 +149,9 @@ class AppSettingsStore(private val context: Context) {
             professionalBengaliVoice = prefs[Keys.PROFESSIONAL_BENGALI_VOICE] ?: false,
             backgroundCommandMode = prefs[Keys.BACKGROUND_COMMAND_MODE] ?: false,
             streamingEnabled = prefs[Keys.STREAMING_ENABLED] ?: true,
+            localNeuralTtsEnabled = prefs[Keys.LOCAL_NEURAL_TTS_ENABLED] ?: false,
+            localNeuralVoice = prefs[Keys.LOCAL_NEURAL_VOICE] ?: "charvi",
+            localNeuralServerUrl = prefs[Keys.LOCAL_NEURAL_SERVER_URL] ?: "http://127.0.0.1:3002",
             memoryEnabled = prefs[Keys.MEMORY_ENABLED] ?: true,
             memoryRetentionDays = prefs[Keys.MEMORY_RETENTION_DAYS] ?: 0,
             customSystemPrompt = prefs[Keys.CUSTOM_SYSTEM_PROMPT] ?: ""
@@ -132,6 +164,14 @@ class AppSettingsStore(private val context: Context) {
 
     fun providerEndpointFlow(provider: AiProviderType): Flow<String> = context.dataStore.data.map { prefs ->
         prefs[Keys.endpointFor(provider.id)] ?: ""
+    }
+
+    val termuxModelsFlow: Flow<List<String>> = context.dataStore.data.map { prefs ->
+        prefs[Keys.TERMUX_MODELS]
+            ?.split("\n")
+            ?.map { it.trim() }
+            ?.filter { it.isNotEmpty() }
+            ?: emptyList()
     }
 
     suspend fun setOnboardingCompleted(completed: Boolean) {
@@ -148,6 +188,14 @@ class AppSettingsStore(private val context: Context) {
 
     suspend fun setProviderEndpoint(provider: AiProviderType, endpoint: String) {
         context.dataStore.edit { it[Keys.endpointFor(provider.id)] = endpoint.trim() }
+    }
+
+    suspend fun setTermuxModels(models: List<String>) {
+        context.dataStore.edit { prefs ->
+            val cleaned = models.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+            if (cleaned.isEmpty()) prefs.remove(Keys.TERMUX_MODELS)
+            else prefs[Keys.TERMUX_MODELS] = cleaned.joinToString("\n")
+        }
     }
 
     suspend fun setLanguage(language: AssistantLanguage) {
@@ -185,6 +233,20 @@ class AppSettingsStore(private val context: Context) {
 
     suspend fun setSpeechPitch(pitch: Float) {
         context.dataStore.edit { it[Keys.SPEECH_PITCH] = pitch.coerceIn(0.5f, 2.0f) }
+    }
+
+    suspend fun setInitiativeLevel(level: String) {
+        val allowed = setOf("OFF", "LOW", "BALANCED", "PROACTIVE")
+        context.dataStore.edit { it[Keys.INITIATIVE_LEVEL] = level.uppercase().takeIf { v -> v in allowed } ?: "BALANCED" }
+    }
+
+    suspend fun setAvatarMode(mode: AssistantAvatarMode) {
+        context.dataStore.edit { it[Keys.AVATAR_MODE] = mode.name }
+    }
+
+    /** Persists the brain snapshot so context survives restarts and provider switches. */
+    suspend fun setBrainState(encoded: String) {
+        context.dataStore.edit { it[Keys.BRAIN_STATE] = encoded.take(16_000) }
     }
 
     suspend fun setLowPowerMode(enabled: Boolean) {
@@ -232,6 +294,20 @@ class AppSettingsStore(private val context: Context) {
 
     suspend fun setStreamingEnabled(enabled: Boolean) {
         context.dataStore.edit { it[Keys.STREAMING_ENABLED] = enabled }
+    }
+
+    suspend fun setLocalNeuralTtsEnabled(enabled: Boolean) {
+        context.dataStore.edit { it[Keys.LOCAL_NEURAL_TTS_ENABLED] = enabled }
+    }
+
+    suspend fun setLocalNeuralVoice(voice: String) {
+        val allowed = setOf("charvi", "ahana", "vaidehi", "malini", "jahnavi")
+        val safe = voice.lowercase().takeIf { it in allowed } ?: "charvi"
+        context.dataStore.edit { it[Keys.LOCAL_NEURAL_VOICE] = safe }
+    }
+
+    suspend fun setLocalNeuralServerUrl(url: String) {
+        context.dataStore.edit { it[Keys.LOCAL_NEURAL_SERVER_URL] = url.trim() }
     }
 
     suspend fun setMemoryEnabled(enabled: Boolean) {
