@@ -1580,6 +1580,7 @@ data class LauncherTileSpec(
 fun jarvisLauncherTileSpecs(): List<LauncherTileSpec> = listOf(
     LauncherTileSpec("Skills Center", "Installed Skills, import, create & activity", JarvisRoutes.SKILLS_CENTER, JarvisColors.ModuleMemory),
     LauncherTileSpec("Activity Timeline", "Local action, confirmation & Skill audit", JarvisRoutes.ACTIVITY_TIMELINE, JarvisColors.ModuleVision),
+    LauncherTileSpec("Data & Privacy", "Real privacy state, export & deletion", JarvisRoutes.PRIVACY_CENTER, JarvisColors.ModuleSettings),
     LauncherTileSpec("AI Chat", "Streaming LLM conversation", JarvisRoutes.CHAT, JarvisColors.ModuleChat),
     LauncherTileSpec("Voice Console", "EN / BN / HI voice control", JarvisRoutes.VOICE_ASSISTANT, JarvisColors.ModuleVoice),
     LauncherTileSpec("Floating Orb", "System-wide overlay HUD", JarvisRoutes.HOLOGRAPHIC_ORB, JarvisColors.NeonCyan),

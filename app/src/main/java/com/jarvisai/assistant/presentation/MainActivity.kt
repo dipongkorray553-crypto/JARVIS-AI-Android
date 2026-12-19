@@ -217,6 +217,17 @@ class MainActivity : ComponentActivity() {
                             )
                         }
 
+                        composable(JarvisRoutes.PRIVACY_CENTER) {
+                            PrivacyCenterScreen(
+                                viewModel = koinViewModel(),
+                                onBack = { navController.popBackStack() },
+                                onOpenProviderSettings = { navController.navigate(JarvisRoutes.PROVIDER_SETTINGS) },
+                                onOpenVoiceSettings = { navController.navigate(JarvisRoutes.ELEVENLABS_SETTINGS) },
+                                onOpenPermissionSettings = { navController.navigate(JarvisRoutes.PERMISSION_DASHBOARD) },
+                                onOpenActivityTimeline = { navController.navigate(JarvisRoutes.ACTIVITY_TIMELINE) }
+                            )
+                        }
+
                         composable(JarvisRoutes.PROVIDER_SETTINGS) {
                             AiProviderSettingsScreen(
                                 settings = settings,

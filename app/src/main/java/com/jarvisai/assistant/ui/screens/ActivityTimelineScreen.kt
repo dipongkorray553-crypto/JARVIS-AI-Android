@@ -176,6 +176,21 @@ fun ActivityTimelineScreen(
                             selected = filter == LedgerFilter.SKILLS,
                             onClick = { viewModel.setFilter(LedgerFilter.SKILLS) }
                         )
+                        TimelineFilterChip(
+                            label = "Provider (${summary.provider + summary.webResearch})",
+                            selected = filter == LedgerFilter.PROVIDER,
+                            onClick = { viewModel.setFilter(LedgerFilter.PROVIDER) }
+                        )
+                        TimelineFilterChip(
+                            label = "Voice (${summary.voice})",
+                            selected = filter == LedgerFilter.VOICE,
+                            onClick = { viewModel.setFilter(LedgerFilter.VOICE) }
+                        )
+                        TimelineFilterChip(
+                            label = "Privacy (${summary.privacy})",
+                            selected = filter == LedgerFilter.PRIVACY,
+                            onClick = { viewModel.setFilter(LedgerFilter.PRIVACY) }
+                        )
                     }
                     Spacer(Modifier.height(4.dp))
                     Text(

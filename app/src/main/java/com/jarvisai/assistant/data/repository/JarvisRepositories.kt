@@ -58,8 +58,13 @@ class ChatRepository(
     private val personalizationStore: PersonalizationStore,
     private val llmChatClient: LlmChatClient,
     private val networkAvailability: NetworkAvailability? = null,
-    private val providerHealthMonitor: ProviderHealthMonitor = ProviderHealthMonitor()
+    private val providerHealthMonitor: ProviderHealthMonitor = ProviderHealthMonitor(),
+    private val actionLedger: com.jarvisai.assistant.domain.activity.ActionLedger? = null
 ) {
+    private fun recordProvider(action: String, outcome: com.jarvisai.assistant.domain.activity.LedgerOutcome, detail: String? = null) {
+        val event = com.jarvisai.assistant.domain.activity.ActionLedgerPolicy.eventForProvider(action, outcome, detail) ?: return
+        runCatching { actionLedger?.record(event) }
+    }
     fun observeConversations(): Flow<List<ConversationEntity>> =
         conversationDao.observeAllConversations()
 
@@ -321,6 +326,12 @@ class ChatRepository(
                 suspend fun emitSourceOnce() {
                     if (!sourceEmitted) {
                         sourceEmitted = true
+                        recordProvider(
+                            if (routeIndex > 0) "provider_failover" else "provider_selected",
+                            com.jarvisai.assistant.domain.activity.LedgerOutcome.SUCCEEDED,
+                            provider.id
+                        )
+                        recordProvider("provider_request_started", com.jarvisai.assistant.domain.activity.LedgerOutcome.SUCCEEDED, provider.id)
                         emit(
                             StreamChunk.SourceSelected(
                                 providerId = provider.id,
@@ -390,6 +401,7 @@ class ChatRepository(
                     }
                     val latencyMs = (System.nanoTime() - startedNanos) / 1_000_000L
                     providerHealthMonitor.recordSuccess(provider, latencyMs)
+                    recordProvider("provider_request_completed", com.jarvisai.assistant.domain.activity.LedgerOutcome.SUCCEEDED, provider.id)
                     emit(StreamChunk.Completed)
                     return@flow
                 }
@@ -397,6 +409,7 @@ class ChatRepository(
                 val message = failed ?: "Request failed"
                 val kind = failedKind ?: ProviderFailureClassifier.classify(message)
                 if (kind == ProviderFailureKind.CANCELLED) {
+                    recordProvider("provider_request_cancelled", com.jarvisai.assistant.domain.activity.LedgerOutcome.CANCELLED, provider.id)
                     throw CancellationException(message)
                 }
                 // Once any token has been emitted the turn belongs to this provider:
@@ -422,9 +435,14 @@ class ChatRepository(
             val failureMessage = providerFailure ?: lastFailure ?: "Request failed"
             val failureKind = if (providerFailure != null) providerFailureKind else lastFailureKind
             providerHealthMonitor.recordFailure(provider, failureKind, failureMessage)
-            if (ProviderFailureClassifier.allowsFailover(failureKind) &&
+            val failover = ProviderFailureClassifier.allowsFailover(failureKind) &&
                 routeIndex < decision.orderedRoutes.lastIndex
-            ) {
+            recordProvider(
+                if (failureKind == ProviderFailureKind.TIMEOUT) "provider_timeout" else "provider_request_failed",
+                com.jarvisai.assistant.domain.activity.LedgerOutcome.FAILED,
+                provider.id
+            )
+            if (failover) {
                 continue@routes
             }
             emit(StreamChunk.Failure(failureMessage, failureKind))

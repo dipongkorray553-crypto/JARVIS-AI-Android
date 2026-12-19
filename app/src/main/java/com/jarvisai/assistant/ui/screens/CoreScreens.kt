@@ -949,6 +949,7 @@ fun ModuleLauncherScreen(
         val iconsByRoute = mapOf(
             JarvisRoutes.SKILLS_CENTER to Icons.Default.Extension,
             JarvisRoutes.ACTIVITY_TIMELINE to Icons.Default.History,
+            JarvisRoutes.PRIVACY_CENTER to Icons.Default.Security,
             JarvisRoutes.CHAT to Icons.Default.Chat,
             JarvisRoutes.VOICE_ASSISTANT to Icons.Default.Mic,
             JarvisRoutes.HOLOGRAPHIC_ORB to Icons.Default.BlurCircular,

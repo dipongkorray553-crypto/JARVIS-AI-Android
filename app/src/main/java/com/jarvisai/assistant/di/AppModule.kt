@@ -113,7 +113,7 @@ val appModule = module {
 
     single { LlmChatClient(get(), get()) }
     single { ElevenLabsClient(androidContext(), get(), get()) }
-    single { WebResearchClient(get()) }
+    single { WebResearchClient(get(), get()) }
     single { NetworkAvailability(androidContext()) }
     single { CognitiveBrain() }
     single { com.jarvisai.assistant.domain.cognitive.CognitiveOrchestrator(get()) }
@@ -127,7 +127,7 @@ val appModule = module {
     }
     single<ActionLedger> { get<FileActionLedger>() }
 
-    single { ChatRepository(get(), get(), get(), get(), get(), get(), get(), get()) }
+    single { ChatRepository(get(), get(), get(), get(), get(), get(), get(), get(), get()) }
     single { ProductivityRepository(get(), get(), get(), get()) }
     single { PhoneAutomationManager(androidContext(), get(), get()) }
     single { BackgroundCommandDispatcher(androidContext(), get(), get(), get(), get(), get()) }
@@ -150,6 +150,7 @@ val appModule = module {
         )
     }
     viewModel { ActivityTimelineViewModel(get(), get()) }
+    viewModel { PrivacyCenterViewModel(androidContext(), get(), get(), get(), get(), get(), get()) }
     viewModel { ChatViewModel(get(), get(), get(), get(), get(), get(), get(), get(), get(), get(), get(), get(), get()) }
     viewModel { SettingsViewModel(get(), get(), get(), get(), get(), get(), get()) }
     viewModel { ProductivityViewModel(get(), get(), get()) }

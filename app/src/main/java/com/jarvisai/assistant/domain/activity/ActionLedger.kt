@@ -19,7 +19,11 @@ import java.util.UUID
 enum class LedgerCategory(val wire: String) {
     ACTION("action"),
     CONFIRMATION("confirmation"),
-    SKILL("skill");
+    SKILL("skill"),
+    PROVIDER("provider"),
+    WEB_RESEARCH("web_research"),
+    VOICE("voice"),
+    PRIVACY("privacy");
 
     companion object {
         fun fromWire(value: String?): LedgerCategory? = entries.firstOrNull { it.wire == value }
@@ -39,7 +43,7 @@ enum class LedgerOutcome(val wire: String) {
 }
 
 /** Timeline filters exposed by the Activity Timeline screen. */
-enum class LedgerFilter { ALL, ACTIONS, CONFIRMATIONS, SKILLS }
+enum class LedgerFilter { ALL, ACTIONS, CONFIRMATIONS, SKILLS, PROVIDER, VOICE, PRIVACY }
 
 /** One safe, local audit record. Raw user content is never part of this model. */
 data class LedgerEvent(
@@ -49,7 +53,9 @@ data class LedgerEvent(
     val action: String,
     val label: String,
     val outcome: LedgerOutcome,
-    val skillId: String? = null
+    val skillId: String? = null,
+    /** Optional bounded safe metadata (allowlisted values only, never raw user content). */
+    val detail: String? = null
 )
 
 /** Bounded, serialized local storage used by the automation layer. */
@@ -73,7 +79,11 @@ data class LedgerSummary(
     val failed: Int,
     val awaitingConfirmation: Int,
     val confirmed: Int,
-    val cancelled: Int
+    val cancelled: Int,
+    val provider: Int = 0,
+    val webResearch: Int = 0,
+    val voice: Int = 0,
+    val privacy: Int = 0
 )
 
 /**
@@ -157,6 +167,62 @@ object ActionLedgerPolicy {
         "Skill rollback failed",
         "Skill audit event"
     )
+
+    private val PROVIDER_LABELS: Map<String, String> = mapOf(
+        "provider_request_started" to "Provider request started",
+        "provider_request_completed" to "Provider request completed",
+        "provider_request_failed" to "Provider request failed",
+        "provider_request_cancelled" to "Provider request cancelled",
+        "provider_selected" to "Provider selected",
+        "provider_failover" to "Provider failover",
+        "provider_timeout" to "Provider timeout"
+    )
+
+    private val WEB_RESEARCH_LABELS: Map<String, String> = mapOf(
+        "web_research_started" to "Web research started",
+        "web_research_completed" to "Web research completed",
+        "web_research_failed" to "Web research failed"
+    )
+
+    private val VOICE_LABELS: Map<String, String> = mapOf(
+        "mic_session_started" to "Microphone session started",
+        "mic_session_stopped" to "Microphone session stopped",
+        "mic_session_failed" to "Microphone session failed",
+        "tts_started" to "TTS started",
+        "tts_completed" to "TTS completed",
+        "tts_failed" to "TTS failed",
+        "wake_word_error" to "Wake-word error"
+    )
+
+    private val PRIVACY_LABELS: Map<String, String> = mapOf(
+        "data_exported" to "Data exported",
+        "data_deleted" to "Data deleted",
+        "ledger_cleared" to "Activity ledger cleared",
+        "retention_applied" to "Retention applied",
+        "permission_state_changed" to "Permission state changed"
+    )
+
+    private val ALLOWED_DETAILS: Set<String> = setOf(
+        "openai", "gemini", "groq", "openrouter", "deepseek", "ollama_cloud", "termux_local", "local_brain",
+        "timeout", "connection", "rate_limit", "server_error", "auth", "config", "invalid_request", "unknown", "cancelled",
+        "consent_disabled", "local_only", "consented_cloud_failover",
+        "stt", "tts", "wake_word", "microphone", "background_voice",
+        "conversation_history", "notes", "reminders", "memory", "activity_ledger", "privacy_export",
+        "granted", "denied", "unavailable"
+    )
+
+    private fun isSafeDetail(detail: String?): Boolean {
+        if (detail == null) return true
+        if (detail.length > 64) return false
+        if (detail.any { it.code < 0x20 || it.code == 0x7F }) return false
+        val normalized = detail.trim().lowercase()
+        return normalized in ALLOWED_DETAILS
+    }
+
+    private fun sanitizeDetail(detail: String?): String? {
+        val clean = detail?.trim()?.take(64)?.filter { it.code >= 0x20 && it.code != 0x7F }
+        return clean?.takeIf { it.isNotBlank() && isSafeDetail(it) }
+    }
 
     fun newId(): String = UUID.randomUUID().toString()
 
@@ -332,6 +398,58 @@ object ActionLedgerPolicy {
         )
     }
 
+    fun eventForProvider(
+        action: String,
+        outcome: LedgerOutcome,
+        detail: String? = null,
+        timestampMillis: Long = System.currentTimeMillis(),
+        id: String = newId()
+    ): LedgerEvent? {
+        val label = PROVIDER_LABELS[action] ?: return null
+        val safe = sanitizeDetail(detail)
+        val event = LedgerEvent(id, timestampMillis, LedgerCategory.PROVIDER, action, label, outcome, detail = safe)
+        return event.takeIf(::isValid)
+    }
+
+    fun eventForWebResearch(
+        action: String,
+        outcome: LedgerOutcome,
+        detail: String? = null,
+        timestampMillis: Long = System.currentTimeMillis(),
+        id: String = newId()
+    ): LedgerEvent? {
+        val label = WEB_RESEARCH_LABELS[action] ?: return null
+        val safe = sanitizeDetail(detail)
+        val event = LedgerEvent(id, timestampMillis, LedgerCategory.WEB_RESEARCH, action, label, outcome, detail = safe)
+        return event.takeIf(::isValid)
+    }
+
+    fun eventForVoice(
+        action: String,
+        outcome: LedgerOutcome,
+        detail: String? = null,
+        timestampMillis: Long = System.currentTimeMillis(),
+        id: String = newId()
+    ): LedgerEvent? {
+        val label = VOICE_LABELS[action] ?: return null
+        val safe = sanitizeDetail(detail)
+        val event = LedgerEvent(id, timestampMillis, LedgerCategory.VOICE, action, label, outcome, detail = safe)
+        return event.takeIf(::isValid)
+    }
+
+    fun eventForPrivacy(
+        action: String,
+        outcome: LedgerOutcome,
+        detail: String? = null,
+        timestampMillis: Long = System.currentTimeMillis(),
+        id: String = newId()
+    ): LedgerEvent? {
+        val label = PRIVACY_LABELS[action] ?: return null
+        val safe = sanitizeDetail(detail)
+        val event = LedgerEvent(id, timestampMillis, LedgerCategory.PRIVACY, action, label, outcome, detail = safe)
+        return event.takeIf(::isValid)
+    }
+
     /** Projects an existing Room Skill audit row into a safe timeline event. */
     fun eventForSkill(
         rowId: Long,
@@ -378,6 +496,7 @@ object ActionLedgerPolicy {
     fun isValid(event: LedgerEvent): Boolean {
         if (event.id.isBlank() || event.id.length > 80 || event.timestampMillis < 0) return false
         if (event.id.any { it.code < 0x20 || it.code == 0x7F }) return false
+        if (!isSafeDetail(event.detail)) return false
         if (event.action == "skill_execution") {
             val skillId = event.skillId ?: return false
             return event.category == LedgerCategory.SKILL &&
@@ -406,6 +525,30 @@ object ActionLedgerPolicy {
                 false
             }
             LedgerCategory.SKILL -> false
+            LedgerCategory.PROVIDER -> {
+                val expected = PROVIDER_LABELS[event.action] ?: return false
+                event.label == expected && event.outcome in setOf(
+                    LedgerOutcome.SUCCEEDED, LedgerOutcome.FAILED, LedgerOutcome.CANCELLED
+                )
+            }
+            LedgerCategory.WEB_RESEARCH -> {
+                val expected = WEB_RESEARCH_LABELS[event.action] ?: return false
+                event.label == expected && event.outcome in setOf(
+                    LedgerOutcome.SUCCEEDED, LedgerOutcome.FAILED, LedgerOutcome.CANCELLED
+                )
+            }
+            LedgerCategory.VOICE -> {
+                val expected = VOICE_LABELS[event.action] ?: return false
+                event.label == expected && event.outcome in setOf(
+                    LedgerOutcome.SUCCEEDED, LedgerOutcome.FAILED, LedgerOutcome.CANCELLED
+                )
+            }
+            LedgerCategory.PRIVACY -> {
+                val expected = PRIVACY_LABELS[event.action] ?: return false
+                event.label == expected && event.outcome in setOf(
+                    LedgerOutcome.SUCCEEDED, LedgerOutcome.FAILED
+                )
+            }
         }
     }
 
@@ -419,6 +562,9 @@ object ActionLedgerPolicy {
         LedgerFilter.ACTIONS -> events.filter { it.category == LedgerCategory.ACTION }
         LedgerFilter.CONFIRMATIONS -> events.filter { it.category == LedgerCategory.CONFIRMATION }
         LedgerFilter.SKILLS -> events.filter { it.category == LedgerCategory.SKILL }
+        LedgerFilter.PROVIDER -> events.filter { it.category == LedgerCategory.PROVIDER || it.category == LedgerCategory.WEB_RESEARCH }
+        LedgerFilter.VOICE -> events.filter { it.category == LedgerCategory.VOICE }
+        LedgerFilter.PRIVACY -> events.filter { it.category == LedgerCategory.PRIVACY }
     }
 
     fun summarize(events: List<LedgerEvent>): LedgerSummary = LedgerSummary(
@@ -430,7 +576,11 @@ object ActionLedgerPolicy {
         failed = events.count { it.outcome == LedgerOutcome.FAILED },
         awaitingConfirmation = events.count { it.outcome == LedgerOutcome.AWAITING_CONFIRMATION },
         confirmed = events.count { it.outcome == LedgerOutcome.CONFIRMED },
-        cancelled = events.count { it.outcome == LedgerOutcome.CANCELLED }
+        cancelled = events.count { it.outcome == LedgerOutcome.CANCELLED },
+        provider = events.count { it.category == LedgerCategory.PROVIDER },
+        webResearch = events.count { it.category == LedgerCategory.WEB_RESEARCH },
+        voice = events.count { it.category == LedgerCategory.VOICE },
+        privacy = events.count { it.category == LedgerCategory.PRIVACY }
     )
 }
 
@@ -456,7 +606,8 @@ object ActionLedgerJson {
                 action = json.stringField("action") ?: return null,
                 label = json.stringField("label") ?: return null,
                 outcome = LedgerOutcome.fromWire(json.stringField("outcome")) ?: return null,
-                skillId = json.stringField("skillId")
+                skillId = json.stringField("skillId"),
+                detail = json.stringField("detail")
             )
             event.takeIf(ActionLedgerPolicy::isValid)
         }.getOrNull()
@@ -484,6 +635,7 @@ object ActionLedgerJson {
         addProperty("label", event.label)
         addProperty("outcome", event.outcome.wire)
         event.skillId?.let { addProperty("skillId", it) }
+        event.detail?.let { addProperty("detail", it) }
     }
 
     private fun JsonObject.stringField(name: String): String? {

@@ -14,9 +14,17 @@ data class WebResearchResult(
     val sourceUrl: String
 )
 
-class WebResearchClient(private val okHttpClient: OkHttpClient) {
+class WebResearchClient(
+    private val okHttpClient: OkHttpClient,
+    private val actionLedger: com.jarvisai.assistant.domain.activity.ActionLedger? = null
+) {
+    private fun record(action: String, outcome: com.jarvisai.assistant.domain.activity.LedgerOutcome) {
+        val event = com.jarvisai.assistant.domain.activity.ActionLedgerPolicy.eventForWebResearch(action, outcome) ?: return
+        runCatching { actionLedger?.record(event) }
+    }
 
     suspend fun search(query: String): Result<WebResearchResult> = withContext(Dispatchers.IO) {
+        record("web_research_started", com.jarvisai.assistant.domain.activity.LedgerOutcome.SUCCEEDED)
         runCatching {
             val encoded = URLEncoder.encode(query.trim(), "UTF-8")
 
@@ -86,6 +94,11 @@ class WebResearchClient(private val okHttpClient: OkHttpClient) {
                 summary = "No concise instant summary was returned. You can open the live search results in browser.",
                 sourceTitle = "DuckDuckGo Web Search",
                 sourceUrl = "https://duckduckgo.com/?q=$encoded"
+            )
+        }.also { result ->
+            record(
+                if (result.isSuccess) "web_research_completed" else "web_research_failed",
+                if (result.isSuccess) com.jarvisai.assistant.domain.activity.LedgerOutcome.SUCCEEDED else com.jarvisai.assistant.domain.activity.LedgerOutcome.FAILED
             )
         }
     }
