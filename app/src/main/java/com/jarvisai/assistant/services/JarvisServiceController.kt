@@ -6,6 +6,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import android.provider.Settings
+import android.speech.SpeechRecognizer
 import androidx.core.content.ContextCompat
 
 /**
@@ -20,15 +21,33 @@ object JarvisServiceController {
 
     fun hasOverlay(context: Context): Boolean = Settings.canDrawOverlays(context)
 
-    fun startWake(context: Context) {
+    fun hasRecognitionEngine(context: Context): Boolean =
+        runCatching { SpeechRecognizer.isRecognitionAvailable(context) }.getOrDefault(false)
+
+    private fun checkWakePrerequisites(context: Context): Boolean {
         if (!hasMicrophone(context)) {
             ServiceStatusBus.updateWake(
                 ServiceCommand.PERMISSION_MISSING,
                 "Microphone permission required",
                 "RECORD_AUDIO not granted"
             )
-            return
+            return false
         }
+        if (!hasRecognitionEngine(context)) {
+            // Never start a microphone FGS that claims wake-word listening when no recognition
+            // engine exists; report the missing dependency honestly instead.
+            ServiceStatusBus.updateWake(
+                ServiceCommand.ERROR,
+                "Speech recognition unavailable",
+                "No speech recognition engine is available on this device"
+            )
+            return false
+        }
+        return true
+    }
+
+    fun startWake(context: Context) {
+        if (!checkWakePrerequisites(context)) return
         start(context, wakeIntent(context, VoiceWakeWordService.ACTION_START), isWake = true)
     }
 
@@ -39,14 +58,7 @@ object JarvisServiceController {
     fun stopWake(context: Context) = start(context, wakeIntent(context, VoiceWakeWordService.ACTION_STOP), true)
 
     fun restartWake(context: Context) {
-        if (!hasMicrophone(context)) {
-            ServiceStatusBus.updateWake(
-                ServiceCommand.PERMISSION_MISSING,
-                "Microphone permission required",
-                "RECORD_AUDIO not granted"
-            )
-            return
-        }
+        if (!checkWakePrerequisites(context)) return
         start(context, wakeIntent(context, VoiceWakeWordService.ACTION_RESTART), isWake = true)
     }
 
@@ -82,7 +94,7 @@ object JarvisServiceController {
 
     /** Diagnostics uses explicit restart actions so a running loop/window is recreated. */
     fun restartBoth(context: Context) {
-        if (hasMicrophone(context)) restartWake(context)
+        if (hasRecognitionEngine(context)) restartWake(context)
         if (hasOverlay(context)) restartOrb(context)
     }
 

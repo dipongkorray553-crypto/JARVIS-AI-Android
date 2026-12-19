@@ -67,7 +67,7 @@ fun AiProviderSettingsScreen(
         ) {
             JarvisTopBar(
                 title = "AI Provider Settings",
-                subtitle = "7 OpenAI-Compatible & Dedicated Providers",
+                subtitle = "8 OpenAI-Compatible & Dedicated Providers",
                 onBack = onBack
             )
 
@@ -158,6 +158,14 @@ fun AiProviderSettingsScreen(
                     Text("Save Custom Endpoint")
                 }
 
+                if (settings.activeProvider == AiProviderType.TERMUX_LOCAL) {
+                    Spacer(Modifier.height(10.dp))
+                    Text("Termux Local Server (same device via Termux)", fontSize = 12.sp, color = JarvisColors.TextSecondary)
+                    OutlinedButton(onClick = { settingsViewModel.testConnectionFor(settings.activeProvider) }) {
+                        Text("Test Connection")
+                    }
+                }
+
                 Spacer(Modifier.height(10.dp))
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Column(Modifier.weight(1f)) {
@@ -232,7 +240,7 @@ fun ApiKeyManagementScreen(
                         OutlinedTextField(
                             value = keyText,
                             onValueChange = { keyText = it },
-                            label = { Text("${cfg.type.displayName} API Key") },
+                            label = { Text(if (cfg.type == AiProviderType.TERMUX_LOCAL) "Gateway API Token (optional)" else "${cfg.type.displayName} API Key") },
                             modifier = Modifier.fillMaxWidth(),
                             singleLine = true,
                             visualTransformation = if (visible) VisualTransformation.None else PasswordVisualTransformation(),

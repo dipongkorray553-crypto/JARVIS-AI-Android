@@ -5,6 +5,11 @@ plugins {
     alias(libs.plugins.ksp)
 }
 
+ksp {
+    // Room schema export so migrations are validated against the real history.
+    arg("room.schemaLocation", "$projectDir/schemas")
+}
+
 android {
     namespace = "com.jarvisai.assistant"
     compileSdk = 35
@@ -103,6 +108,7 @@ dependencies {
     implementation(libs.mlkit.text.recognition)
     implementation(libs.mlkit.barcode.scanning)
     implementation(libs.mlkit.face.detection)
+    implementation(libs.mlkit.objectdetection)
 
     debugImplementation(libs.androidx.compose.ui.tooling)
 
@@ -110,6 +116,10 @@ dependencies {
     testImplementation(libs.kotlinx.coroutines.test)
     testImplementation(libs.okhttp.mockwebserver)
     testImplementation(libs.mockk)
+    // S10.1 test-only runtime verification: real Android context (Robolectric),
+    // real Koin container (koin-core via koin-android) and ApplicationProvider.
+    testImplementation(libs.robolectric)
+    testImplementation(libs.androidx.test.core)
 
     androidTestImplementation(libs.androidx.test.core)
     androidTestImplementation(libs.androidx.test.runner)
